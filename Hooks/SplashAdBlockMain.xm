@@ -4,7 +4,7 @@
 #import "SplashAdBlockPrivate.h"
 
 // ============================================================================
-// 通用屏蔽插件（v0.6.1）
+// 通用屏蔽插件（v0.6.2）
 //
 // 已精准适配（v0.5.1 之前的屏蔽逻辑一行未改）：
 //  · 掌盟 com.tencent.ied.app.lolbible —— 广点通 GDT 开屏（透明化）
@@ -36,7 +36,21 @@
 //  · 百度网盘 com.baidu.netdisk           —— 开屏独立 window（BDNCSplashAdvertiseWindow，
 //                                        root=BDNCSplashAdvertiseViewController）沉底 + 关交互，
 //                                        不动 alpha 保曝光；启动期 15s 拦摇一摇离站 openURL
-//                                        跳淘宝（v0.6.1 验证中）
+//                                        跳淘宝（v0.6.1 定版）
+//  · 腾讯视频 com.tencent.live4iphone      —— v0.6.2 验证中：开屏官方开关 isQADSplashEnabled→NO +
+//                                        吞 QADSplashWindow setSplashViewController:；片头广告吞
+//                                        QADPauseModel setPauseAdItem: / QADInsideAdxPauseItemView
+//                                        setAdxPauseItem:（竞品「广告终结者」腾讯视频.dylib 反汇编）
+//
+// v0.6.2 腾讯视频（参考竞品「广告终结者」腾讯视频.dylib constructor 反汇编，44 个 hook 表）：
+//  · 开屏正解（源头禁加载，同百度地图/京东，安全）：QADSplashSDK -isQADSplashEnabled → 返回 NO
+//    （竞品 replacement = `mov w0,#0; ret`），App 自己走无开屏路径；QADSplashWindow -setSplashViewController:
+//    → ret（吞 VC 注入，纯 setter 非回调）。
+//  · 片头/暂停广告：QADPauseModel -setPauseAdItem: / QADInsideAdxPauseItemView -setAdxPauseItem:
+//    → ret（数据注入 setter，安全）。竞品还 hook 了 QNBQQPlayerPlugin -pauseVideoNeedAds:
+//    （orig + 强制 w2=0）等播放器方法，参数语义不明、可能影响正常播放，本版**不做**。
+//  · 先带诊断日志验证命中（类名来自竞品同版本 hook 表，非猜）；真机确认无广告、播放正常后定版关日志。
+//
 //
 // v0.6.1 百度网盘开屏（v0.6.0 真机日志已定位）：
 //  · 广告是独立 UIWindow 类名 BDNCSplashAdvertiseWindow、root=BDNCSplashAdvertiseViewController，
@@ -359,8 +373,13 @@ static BOOL splash_adblock_isNetdisk(void) {
     return [b isEqualToString:@"com.baidu.netdisk"];
 }
 
+static BOOL splash_adblock_isTencentVideo(void) {
+    NSString *b = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
+    return [b isEqualToString:@"com.tencent.live4iphone"];
+}
+
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.6.1"
+#define SPLASH_ADBLOCK_VERSION @"0.6.2"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -370,11 +389,12 @@ static BOOL splash_adblock_isNetdisk(void) {
 //          小翼管家 v0.5.5 诊断中（等它下次出广告抓日志，探针与日志继续保留）；
 //          知乎 v0.5.6 诊断→v0.5.7 压制验证→v0.5.8 定版（压制逻辑保留，日志关掉）；
 //          小度 v0.5.8 诊断→v0.5.9 压制验证→v0.6.0 定版（压制逻辑保留，日志关掉）；
-//          百度网盘 v0.6.0 诊断→v0.6.1 压制验证中（与小翼管家并存：沙盒独立、各写各的日志）。
+//          百度网盘 v0.6.0 诊断→v0.6.1 压制验证→v0.6.2 定版（压制逻辑保留，日志关掉）；
+//          腾讯视频 v0.6.2 验证中（与小翼管家并存：沙盒独立、各写各的日志）。
 static BOOL splash_adblock_logEnabled(void) {
     NSString *bundle = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
     return [bundle isEqualToString:@"com.chinatelecom.tygq"]
-        || [bundle isEqualToString:@"com.baidu.netdisk"];
+        || [bundle isEqualToString:@"com.tencent.live4iphone"];
 }
 
 // 本次会话的唯一标志（版本号 + 启动时间戳），进程内只生成一次。
@@ -402,6 +422,7 @@ static NSString *splash_adblock_logTag(void) {
     if ([bundle isEqualToString:@"com.xiachufang.recipe"]) tag = @"xiachufang";
     if ([bundle isEqualToString:@"com.feng.New.WPForumClient"]) tag = @"weiphone";
     if ([bundle isEqualToString:@"com.zhihu.ios"]) tag = @"zhihu";   // 末段 ios 太通用
+    if ([bundle isEqualToString:@"com.tencent.live4iphone"]) tag = @"qqlive";
     return tag;
 }
 
@@ -2084,6 +2105,68 @@ static inline double splash_adblock_zhiboElapsed(void) {
     BOOL show = %orig;
     if (show && splash_adblock_enabled() && splash_adblock_isJD()) return NO;
     return show;
+}
+%end
+
+#pragma mark - 腾讯视频：开屏 + 片头广告（竞品「广告终结者」腾讯视频.dylib 反汇编，v0.6.2）
+
+// 竞品 constructor 用 MSHookMessageEx 逐个 hook，44 条。开屏与片头核心：
+//   QADSplashSDK          -isQADSplashEnabled          -> mov w0,#0 (NO)  开屏总开关
+//   QADSplashWindow       -setSplashViewController:    -> ret              吞 VC 注入
+//   QADPauseModel         -setPauseAdItem:             -> ret              片头广告数据
+//   QADInsideAdxPauseItemView -setAdxPauseItem:        -> ret              贴片广告数据
+// 全部是"开关判定/数据注入 setter"，非 show/load/回调，安全（同百度地图/12306）。
+// 先带日志验证命中；真机确认无广告、播放正常后定版关日志。
+%hook QADSplashSDK
+- (BOOL)isQADSplashEnabled {
+    BOOL enabled = %orig;
+    if (enabled && splash_adblock_enabled() && splash_adblock_isTencentVideo()) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            splash_adblock_log(@"[tx][BLOCK] QADSplashSDK isQADSplashEnabled YES -> NO");
+        });
+        return NO;
+    }
+    return enabled;
+}
+%end
+
+%hook QADSplashWindow
+- (void)setSplashViewController:(id)vc {
+    if (splash_adblock_enabled() && splash_adblock_isTencentVideo()) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            splash_adblock_log(@"[tx][BLOCK] QADSplashWindow setSplashViewController: -> swallow");
+        });
+        return;
+    }
+    %orig;
+}
+%end
+
+%hook QADPauseModel
+- (void)setPauseAdItem:(id)item {
+    if (splash_adblock_enabled() && splash_adblock_isTencentVideo()) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            splash_adblock_log(@"[tx][BLOCK] QADPauseModel setPauseAdItem: -> swallow");
+        });
+        return;
+    }
+    %orig;
+}
+%end
+
+%hook QADInsideAdxPauseItemView
+- (void)setAdxPauseItem:(id)item {
+    if (splash_adblock_enabled() && splash_adblock_isTencentVideo()) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            splash_adblock_log(@"[tx][BLOCK] QADInsideAdxPauseItemView setAdxPauseItem: -> swallow");
+        });
+        return;
+    }
+    %orig;
 }
 %end
 

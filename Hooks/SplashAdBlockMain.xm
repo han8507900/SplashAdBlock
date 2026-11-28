@@ -4,7 +4,7 @@
 #import "SplashAdBlockPrivate.h"
 
 // ============================================================================
-// 通用屏蔽插件（v0.5.7）
+// 通用屏蔽插件（v0.5.8）
 //
 // 已精准适配（v0.5.1 之前的屏蔽逻辑一行未改）：
 //  · 掌盟 com.tencent.ied.app.lolbible —— 广点通 GDT 开屏（透明化）
@@ -28,7 +28,15 @@
 //  · 小翼管家 com.chinatelecom.tygq     —— v0.5.5 诊断中：开屏广告，先取证不屏蔽。
 //                                        （暂无广告，探针与日志保留，等下次出广告抓日志）
 //  · 知乎   com.zhihu.ios               —— ZHADSDK 开屏独立 window（level=2001）压到主界面
-//                                        之下 + 关交互，不动 alpha 保曝光判定（v0.5.7）
+//                                        之下 + 关交互，不动 alpha 保曝光判定（v0.5.7 定版）
+//  · 小度   com.baidu.superduer          —— v0.5.8 诊断中：开屏摇一摇广告，先取证不改 UI。
+//
+// v0.5.8 小度诊断（用户："知乎没问题了，下一个是小度 app，小度 app 开屏是摇一摇广告"）：
+//  · plist 新增第 13 个 bundle com.baidu.superduer（App Store id 1437733193，两个独立来源核对）；
+//  · logEnabled 把知乎移出（v0.5.7 真机确认无广告无黑屏，压制逻辑保留、日志关掉），改为
+//    小翼管家 + 小度并存：两个诊断 App 沙盒独立，各写各的 SplashAdBlock_<tag>.log；
+//  · xd 探针复用 ty 结构，额外记录 openURL（摇一摇跳App/商店的常见出口）与 present；
+//    类名关键词加 shake / baiduad / bdad / duad，20s 封顶，只取证不动任何 UI。
 //
 // v0.5.7 知乎开屏（v0.5.6 真机日志已定位：广告是 level=2001 的独立 UIWindow，root=
 //  _TtCC7ZHADSDK8LaunchAD14ViewController，t0.4~t7 存在，主界面 ZHRootWindow level=0 全程正常）：
@@ -313,8 +321,13 @@ static BOOL splash_adblock_isZhihu(void) {
     return [b isEqualToString:@"com.zhihu.ios"];
 }
 
+static BOOL splash_adblock_isXiaodu(void) {
+    NSString *b = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
+    return [b isEqualToString:@"com.baidu.superduer"];
+}
+
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.5.7"
+#define SPLASH_ADBLOCK_VERSION @"0.5.8"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -322,12 +335,12 @@ static BOOL splash_adblock_isZhihu(void) {
 //          下厨房 v0.3.2~v0.3.4 诊断→v0.3.5 定版；威锋 v0.4.0~v0.5.0 诊断→v0.5.1 定版；
 //          京东 v0.5.2 诊断→v0.5.3 开屏修复→v0.5.4 定版；
 //          小翼管家 v0.5.5 诊断中（等它下次出广告抓日志，探针与日志继续保留）；
-//          知乎 v0.5.6 诊断中→v0.5.7 开屏压制验证中（两个诊断 App 同时写日志，互不干扰；
-//          各自定版后逐个移出）。
+//          知乎 v0.5.6 诊断→v0.5.7 压制验证→v0.5.8 定版（压制逻辑保留，日志关掉）；
+//          小度 v0.5.8 诊断中（与小翼管家并存：沙盒独立、各写各的日志，互不干扰）。
 static BOOL splash_adblock_logEnabled(void) {
     NSString *bundle = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
     return [bundle isEqualToString:@"com.chinatelecom.tygq"]
-        || [bundle isEqualToString:@"com.zhihu.ios"];
+        || [bundle isEqualToString:@"com.baidu.superduer"];
 }
 
 // 本次会话的唯一标志（版本号 + 启动时间戳），进程内只生成一次。
@@ -1484,6 +1497,12 @@ static void splash_adblock_tyOnAppear(UIViewController *vc);
 // 知乎开屏压制前向声明（实现在文件后段；事件驱动 + 有限 tick，不动 alpha）
 static void splash_adblock_zhCheckWindow(UIWindow *w);
 static void splash_adblock_zhStartProtection(void);
+// 小度探针前向声明（v0.5.8，含 openURL 记录，定位摇一摇跳转出口）
+static BOOL splash_adblock_xdProbeActive(void);
+static void splash_adblock_xdOnAddSubview(UIWindow *w, UIView *v);
+static void splash_adblock_xdOnPresent(UIViewController *vc);
+static void splash_adblock_xdOnAppear(UIViewController *vc);
+static void splash_adblock_xdStartProbe(void);
 
 %hook UIWindow
 - (void)didAddSubview:(UIView *)subview {
@@ -1496,6 +1515,10 @@ static void splash_adblock_zhStartProtection(void);
     }
     if (splash_adblock_isZhihu()) {
         splash_adblock_zhCheckWindow(self);
+        return;
+    }
+    if (splash_adblock_isXiaodu()) {
+        splash_adblock_xdOnAddSubview(self, subview);
         return;
     }
     if (!splash_adblock_wpActive() || !splash_adblock_wpShieldActive()) return;
@@ -1527,6 +1550,10 @@ static void splash_adblock_zhStartProtection(void);
 
 %hook UIApplication
 - (BOOL)openURL:(NSURL *)url {
+    // 小度诊断：只记录摇一摇可能的跳转出口，不拦截、不改返回值。
+    if (splash_adblock_xdProbeActive()) {
+        splash_adblock_log([NSString stringWithFormat:@"[xd][openURL] %@", url.absoluteString]);
+    }
     if (splash_adblock_xcfShouldBlockURL(url) || splash_adblock_wpShouldBlockURL(url)) {
         splash_adblock_log([NSString stringWithFormat:@"[shield] block openURL:%@", url.absoluteString]);
         return NO;
@@ -1535,6 +1562,9 @@ static void splash_adblock_zhStartProtection(void);
 }
 - (void)openURL:(NSURL *)url options:(NSDictionary<NSString *, id> *)options
         completionHandler:(void (^)(BOOL success))completion {
+    if (splash_adblock_xdProbeActive()) {
+        splash_adblock_log([NSString stringWithFormat:@"[xd][openURL-options] %@", url.absoluteString]);
+    }
     if (splash_adblock_xcfShouldBlockURL(url) || splash_adblock_wpShouldBlockURL(url)) {
         splash_adblock_log([NSString stringWithFormat:@"[shield] block openURL:%@ options", url.absoluteString]);
         if (completion) completion(NO);
@@ -1942,8 +1972,9 @@ static inline double splash_adblock_zhiboElapsed(void) {
         }
     }
 
-    // ---- 小翼管家诊断：记录所有 present 的 VC，定位开屏广告真实类名 ----
+    // ---- 小翼管家 / 小度诊断：记录所有 present 的 VC（摇一摇落地页可能是进程内 present） ----
     if (splash_adblock_isTYGQ()) splash_adblock_tyOnPresent(vc);
+    if (splash_adblock_isXiaodu()) splash_adblock_xdOnPresent(vc);
 
     // v0.1.9：微博开屏靠「精准 fade + 广告 VC viewDidAppear 提前切主界面」，无探针。
     // v0.3.3：下厨房开屏靠精准 hook BeiZiSplash 吞加载（见上），无全局探针。
@@ -1982,8 +2013,9 @@ static inline double splash_adblock_zhiboElapsed(void) {
         splash_adblock_fadeTree(self.view);
     }
 
-    // ---- 小翼管家诊断：记录所有出现的 VC（开屏可能不是 present 出来的） ----
+    // ---- 小翼管家 / 小度诊断：记录所有出现的 VC（开屏可能不是 present 出来的） ----
     if (splash_adblock_isTYGQ()) splash_adblock_tyOnAppear(self);
+    if (splash_adblock_isXiaodu()) splash_adblock_xdOnAppear(self);
 
     // ---- 威锋：开屏 VC（present 之外的形态，如 root/child 直接挂载）同样透明化 + dismiss ----
     if (splash_adblock_wpActive() && splash_adblock_wpProbeActive()
@@ -2154,6 +2186,158 @@ static void splash_adblock_tyStartProbe(void) {
     }
 }
 
+#pragma mark - 小度：开屏摇一摇广告诊断探针（v0.5.8 临时，定版必须整体移除）
+
+// 小度 com.baidu.superduer：先只取证、不改任何 UI（不动 alpha / 不动层级 / 不移除 / 不拦跳转）。
+// 重点抓摇一摇的两条出口：openURL（跳其他 App/商店）与 present（进程内落地页）。
+// 严格封顶：20s 后自动失效；6 次窗口快照；70 条加子视图；60 条 present；60 条 VC；
+// 类名只 dump 一次（objc_copyClassList / class_copyMethodList 全部配对 free）。
+// 无 NSTimer、无观察者、无常驻轮询；全部是一次性 dispatch_after，11s 结束。
+static NSTimeInterval splash_adblock_xdLaunchTime = 0;
+static NSInteger splash_adblock_xdAddCount = 0;
+static NSInteger splash_adblock_xdPresentCount = 0;
+static NSInteger splash_adblock_xdAppearCount = 0;
+static NSInteger splash_adblock_xdDumpCount = 0;
+static BOOL splash_adblock_xdClassDumped = NO;
+
+static BOOL splash_adblock_xdProbeActive(void) {
+    if (!splash_adblock_enabled() || !splash_adblock_isXiaodu()) return NO;
+    if (splash_adblock_xdLaunchTime <= 0) {
+        splash_adblock_xdLaunchTime = [[NSDate date] timeIntervalSince1970];
+    }
+    return ([[NSDate date] timeIntervalSince1970] - splash_adblock_xdLaunchTime) < 20.0;
+}
+
+// 广告类名特征：通用广告语义 + 摇一摇 + 百度系广告前缀（不挂 baidu/duer 泛词，避免 50 个
+// 候选被 App 自己的普通类占满）。
+static BOOL splash_adblock_xdNameLooksLikeAd(NSString *n) {
+    if (!n) return NO;
+    NSString *l = [n lowercaseString];
+    NSArray *keys = @[@"splash", @"flash", @"startup", @"launchad", @"openad",
+                      @"adview", @"adsdk", @"gdt", @"csj", @"pangolin", @"bumble",
+                      @"screenad", @"shake", @"shakeshake", @"baiduad", @"bdad",
+                      @"duad", @"admanager", @"adcontroller", @"splashview", @"launchscreen"];
+    for (NSString *k in keys) {
+        if ([l rangeOfString:k].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
+static NSString *splash_adblock_xdBrief(UIView *v) {
+    if (!v) return @"(nil)";
+    return [NSString stringWithFormat:@"%@ f=%@ a=%.2f h=%d",
+            NSStringFromClass([v class]), NSStringFromCGRect(v.frame), v.alpha, v.hidden ? 1 : 0];
+}
+
+static void splash_adblock_xdOnAddSubview(UIWindow *w, UIView *v) {
+    if (!splash_adblock_xdProbeActive() || splash_adblock_xdAddCount >= 70) return;
+    splash_adblock_xdAddCount++;
+    splash_adblock_log([NSString stringWithFormat:@"[xd][add #%ld] win=%@ %@",
+        (long)splash_adblock_xdAddCount, NSStringFromClass([w class]), splash_adblock_xdBrief(v)]);
+}
+
+static void splash_adblock_xdOnPresent(UIViewController *vc) {
+    if (!vc || !splash_adblock_xdProbeActive() || splash_adblock_xdPresentCount >= 60) return;
+    splash_adblock_xdPresentCount++;
+    NSString *n = NSStringFromClass([vc class]);
+    splash_adblock_log([NSString stringWithFormat:@"[xd][present #%ld] VC=%@ %@%@",
+        (long)splash_adblock_xdPresentCount, n, splash_adblock_xdBrief(vc.view),
+        splash_adblock_xdNameLooksLikeAd(n) ? @"  <<< AD-LIKE" : @""]);
+}
+
+static void splash_adblock_xdOnAppear(UIViewController *vc) {
+    if (!vc || !splash_adblock_xdProbeActive() || splash_adblock_xdAppearCount >= 60) return;
+    splash_adblock_xdAppearCount++;
+    NSString *n = NSStringFromClass([vc class]);
+    splash_adblock_log([NSString stringWithFormat:@"[xd][appear #%ld] VC=%@ %@%@",
+        (long)splash_adblock_xdAppearCount, n, splash_adblock_xdBrief(vc.view),
+        splash_adblock_xdNameLooksLikeAd(n) ? @"  <<< AD-LIKE" : @""]);
+}
+
+static void splash_adblock_xdDumpWindows(NSString *why) {
+    if (!splash_adblock_xdProbeActive() || splash_adblock_xdDumpCount >= 6) return;
+    splash_adblock_xdDumpCount++;
+    for (UIWindow *w in [[UIApplication sharedApplication] windows]) {
+        splash_adblock_log([NSString stringWithFormat:
+            @"[xd][win %@] %@ level=%.0f key=%d root=%@ f=%@ a=%.2f h=%d",
+            why, NSStringFromClass([w class]), w.windowLevel, w.isKeyWindow ? 1 : 0,
+            NSStringFromClass([w.rootViewController class]) ?: @"(nil)",
+            NSStringFromCGRect(w.frame), w.alpha, w.hidden ? 1 : 0]);
+        NSInteger subs = 0;
+        for (UIView *sub in [w.subviews copy]) {
+            if (subs++ >= 5) break;
+            splash_adblock_log([NSString stringWithFormat:@"[xd][  sub %@] %@", why,
+                                splash_adblock_xdBrief(sub)]);
+            NSInteger inner = 0;
+            for (UIView *s2 in [sub.subviews copy]) {
+                if (inner++ >= 3) break;
+                splash_adblock_log([NSString stringWithFormat:@"[xd][    in %@] %@", why,
+                                    splash_adblock_xdBrief(s2)]);
+            }
+        }
+    }
+}
+
+// 类名 + 方法签名：只在 t>=1.0 做一次。所有 runtime 拷贝都配对 free（内存铁律）。
+static void splash_adblock_xdDumpClasses(void) {
+    if (splash_adblock_xdClassDumped || !splash_adblock_xdProbeActive()) return;
+    splash_adblock_xdClassDumped = YES;
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    if (!classes) return;
+    NSMutableArray *hits = [NSMutableArray array];
+    for (unsigned int i = 0; i < count; i++) {
+        const char *cn = class_getName(classes[i]);
+        if (!cn) continue;
+        NSString *name = [NSString stringWithUTF8String:cn];
+        if (!name) continue;
+        if (splash_adblock_xdNameLooksLikeAd(name)) {
+            [hits addObject:name];
+            if (hits.count >= 50) break;
+        }
+    }
+    free(classes);
+    splash_adblock_log([NSString stringWithFormat:@"[xd][cls] total candidates=%ld", (long)hits.count]);
+    for (NSString *name in hits) {
+        splash_adblock_log([NSString stringWithFormat:@"[xd][cls] %@", name]);
+    }
+    NSInteger dumped = 0;
+    for (NSString *name in hits) {
+        if (dumped >= 5) break;
+        Class c = NSClassFromString(name);
+        if (!c) continue;
+        unsigned int mcount = 0;
+        Method *methods = class_copyMethodList(c, &mcount);
+        if (!methods) continue;
+        NSMutableArray *sels = [NSMutableArray array];
+        for (unsigned int j = 0; j < mcount; j++) {
+            if (sels.count >= 35) break;
+            [sels addObject:NSStringFromSelector(method_getName(methods[j]))];
+        }
+        free(methods);
+        splash_adblock_log([NSString stringWithFormat:@"[xd][meth] %@ -> %@",
+                            name, [sels componentsJoinedByString:@","]]);
+        dumped++;
+    }
+}
+
+// 6 个一次性快照 + 1 次类名 dump；11s 自然结束，无常驻任务。
+static void splash_adblock_xdStartProbe(void) {
+    if (!splash_adblock_enabled() || !splash_adblock_isXiaodu()) return;
+    splash_adblock_xdLaunchTime = [[NSDate date] timeIntervalSince1970];
+    splash_adblock_log(@"[xd] probe armed: 20s window, 6 snapshots, no UI change");
+    NSArray *ticks = @[@0.4, @1.0, @2.0, @4.0, @7.0, @11.0];
+    for (NSNumber *t in ticks) {
+        double delay = t.doubleValue;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!splash_adblock_xdProbeActive()) return;
+            splash_adblock_xdDumpWindows([NSString stringWithFormat:@"t%.1f", delay]);
+            if (delay >= 1.0) splash_adblock_xdDumpClasses();
+        });
+    }
+}
+
 #pragma mark - 知乎：开屏广告压制（ZHADSDK LaunchAD 独立 window）
 
 // v0.5.6 真机日志确认：广告是 level=2001 的独立 UIWindow，root=
@@ -2226,5 +2410,6 @@ static void splash_adblock_zhStartProtection(void) {
         splash_adblock_wpInstallSplashHook();
         splash_adblock_tyStartProbe();     // 小翼管家：开屏广告取证（只记录，不改 UI）
         splash_adblock_zhStartProtection(); // 知乎：压制 ZHADSDK 开屏 window（7 次兜底自停）
+        splash_adblock_xdStartProbe();     // 小度：开屏摇一摇广告取证（含 openURL / present 出口）
     }
 }

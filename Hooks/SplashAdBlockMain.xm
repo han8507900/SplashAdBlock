@@ -1586,7 +1586,7 @@ static BOOL splash_adblock_txNameLooksLikeAd(NSString *n) {
 static void splash_adblock_txDumpClasses(NSString *tag) {
     if (splash_adblock_txDumpLines >= 300) return;
     @autoreleasepool {
-        int count = 0;
+        unsigned int count = 0;
         Class *list = objc_copyClassList(&count);
         if (!list) return;
         NSMutableArray *names = [NSMutableArray array];

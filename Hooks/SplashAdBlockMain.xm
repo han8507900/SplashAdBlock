@@ -4,7 +4,7 @@
 #import "SplashAdBlockPrivate.h"
 
 // ============================================================================
-// 通用屏蔽插件（v0.6.2）
+// 通用屏蔽插件（v0.6.3）
 //
 // 已精准适配（v0.5.1 之前的屏蔽逻辑一行未改）：
 //  · 掌盟 com.tencent.ied.app.lolbible —— 广点通 GDT 开屏（透明化）
@@ -37,19 +37,19 @@
 //                                        root=BDNCSplashAdvertiseViewController）沉底 + 关交互，
 //                                        不动 alpha 保曝光；启动期 15s 拦摇一摇离站 openURL
 //                                        跳淘宝（v0.6.1 定版）
-//  · 腾讯视频 com.tencent.live4iphone      —— v0.6.2 验证中：开屏官方开关 isQADSplashEnabled→NO +
-//                                        吞 QADSplashWindow setSplashViewController:；片头广告吞
-//                                        QADPauseModel setPauseAdItem: / QADInsideAdxPauseItemView
-//                                        setAdxPauseItem:（竞品「广告终结者」腾讯视频.dylib 反汇编）
+//  · 腾讯视频 com.tencent.live4iphone      —— v0.6.3 验证中：开屏已真机确认消失（QADSplashWindow
+//                                        吞 VC 注入）；片头广告 v0.6.2 两条 setter 真机从未命中，
+//                                        本版新增竞品同表的 QNBQQPlayerPlugin -pauseVideoNeedAds:
+//                                        （把入参强制 NO 后仍调原方法，不掐播放链）
 //
-// v0.6.2 腾讯视频（参考竞品「广告终结者」腾讯视频.dylib constructor 反汇编，44 个 hook 表）：
-//  · 开屏正解（源头禁加载，同百度地图/京东，安全）：QADSplashSDK -isQADSplashEnabled → 返回 NO
-//    （竞品 replacement = `mov w0,#0; ret`），App 自己走无开屏路径；QADSplashWindow -setSplashViewController:
-//    → ret（吞 VC 注入，纯 setter 非回调）。
-//  · 片头/暂停广告：QADPauseModel -setPauseAdItem: / QADInsideAdxPauseItemView -setAdxPauseItem:
-//    → ret（数据注入 setter，安全）。竞品还 hook 了 QNBQQPlayerPlugin -pauseVideoNeedAds:
-//    （orig + 强制 w2=0）等播放器方法，参数语义不明、可能影响正常播放，本版**不做**。
-//  · 先带诊断日志验证命中（类名来自竞品同版本 hook 表，非猜）；真机确认无广告、播放正常后定版关日志。
+// v0.6.3 腾讯视频（v0.6.2 真机日志：只命中 QADSplashWindow setSplashViewController:，
+//                   QADPauseModel/QADInsideAdxPauseItemView 两条 setter 从未被调用）：
+//  · 片头广告真正入口改为竞品同表的 QNBQQPlayerPlugin -pauseVideoNeedAds:；反汇编其 replacement
+//    为 `mov w2,#0; ldr x3,&orig; br x3` —— 把入参强制 NO 后照常调原方法，不改返回值、不吞调用，
+//    属于"告诉播放器这段不需要广告"的官方判定型，不碰播放器 show/load/回调，最安全。
+//  · 另加两个视图类的一次性命中日志（QADInsideVideoPauseItemView / QMTADSplitBelowPlayerView
+//    的 layoutSubviews，仍调 %orig 不改行为），用于下一版定位是否还有残留广告视图。
+//  · 先带诊断日志验证命中；真机确认片头无广告、播放正常后定版关日志。
 //
 //
 // v0.6.1 百度网盘开屏（v0.6.0 真机日志已定位）：
@@ -379,7 +379,7 @@ static BOOL splash_adblock_isTencentVideo(void) {
 }
 
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.6.2"
+#define SPLASH_ADBLOCK_VERSION @"0.6.3"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -390,7 +390,8 @@ static BOOL splash_adblock_isTencentVideo(void) {
 //          知乎 v0.5.6 诊断→v0.5.7 压制验证→v0.5.8 定版（压制逻辑保留，日志关掉）；
 //          小度 v0.5.8 诊断→v0.5.9 压制验证→v0.6.0 定版（压制逻辑保留，日志关掉）；
 //          百度网盘 v0.6.0 诊断→v0.6.1 压制验证→v0.6.2 定版（压制逻辑保留，日志关掉）；
-//          腾讯视频 v0.6.2 验证中（与小翼管家并存：沙盒独立、各写各的日志）。
+//          腾讯视频 v0.6.2 开屏验证通过→v0.6.3 片头广告验证中（与小翼管家并存：沙盒独立、
+//          各写各的日志；定版后必须移出白名单）。
 static BOOL splash_adblock_logEnabled(void) {
     NSString *bundle = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
     return [bundle isEqualToString:@"com.chinatelecom.tygq"]
@@ -2108,7 +2109,7 @@ static inline double splash_adblock_zhiboElapsed(void) {
 }
 %end
 
-#pragma mark - 腾讯视频：开屏 + 片头广告（竞品「广告终结者」腾讯视频.dylib 反汇编，v0.6.2）
+#pragma mark - 腾讯视频：开屏 + 片头广告（竞品「广告终结者」腾讯视频.dylib 反汇编，v0.6.3）
 
 // 竞品 constructor 用 MSHookMessageEx 逐个 hook，44 条。开屏与片头核心：
 //   QADSplashSDK          -isQADSplashEnabled          -> mov w0,#0 (NO)  开屏总开关
@@ -2167,6 +2168,52 @@ static inline double splash_adblock_zhiboElapsed(void) {
         return;
     }
     %orig;
+}
+%end
+
+// v0.6.3：片头/暂停广告真正入口。竞品 replacement 反汇编：
+//   7848: nop
+//   784c: ldr x3, #0xc210     ; &orig
+//   7850: mov w2, #0          ; 第一个入参强制 NO
+//   7854: br x3               ; 照常调原方法，不改返回值、不吞调用链
+// 属于"官方无广告判定"型（同百度地图 isSplashShowClosed / 京东 canShowLaunchADView），
+// 不碰播放器的 show/load/回调，不会导致播放卡死。v0.6.2 误判为风险而未加。
+%hook QNBQQPlayerPlugin
+- (BOOL)pauseVideoNeedAds:(BOOL)needAds {
+    if (splash_adblock_enabled() && splash_adblock_isTencentVideo()) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            splash_adblock_log(@"[tx][BLOCK] QNBQQPlayerPlugin pauseVideoNeedAds: orig=%d -> force NO", needAds);
+        });
+        return %orig(NO);
+    }
+    return %orig(needAds);
+}
+%end
+
+// v0.6.3 临时诊断（不改行为，仍调 %orig）：确认残留广告视图类是否被实例化。
+// 定版时连同上方的 dispatch_once 日志一起移除。
+%hook QADInsideVideoPauseItemView
+- (void)layoutSubviews {
+    %orig;
+    if (splash_adblock_enabled() && splash_adblock_isTencentVideo()) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            splash_adblock_log(@"[tx][PROBE] QADInsideVideoPauseItemView layoutSubviews hit");
+        });
+    }
+}
+%end
+
+%hook QMTADSplitBelowPlayerView
+- (void)layoutSubviews {
+    %orig;
+    if (splash_adblock_enabled() && splash_adblock_isTencentVideo()) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            splash_adblock_log(@"[tx][PROBE] QMTADSplitBelowPlayerView layoutSubviews hit");
+        });
+    }
 }
 %end
 

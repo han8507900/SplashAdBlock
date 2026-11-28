@@ -115,3 +115,30 @@
 + (void)requestReview;
 + (void)requestReviewInScene:(id)scene;
 @end
+
+// -------- 腾讯视频开屏 + 片头广告（竞品「广告终结者」腾讯视频.dylib 反汇编确认，v0.6.3）--------
+// 竞品 constructor MSHookMessageEx 42 条（反汇编提取），核心几条全是开关判定/数据注入 setter：
+//   QADSplashSDK -isQADSplashEnabled (BOOL) -> NO  开屏总开关
+//   QADSplashWindow -setSplashViewController: -> ret
+//   QADPauseModel -setPauseAdItem: -> ret  片头广告数据（v0.6.3 真机从未命中）
+//   QADInsideAdxPauseItemView -setAdxPauseItem: -> ret  贴片广告数据（v0.6.3 真机从未命中）
+//   QNBQQPlayerPlugin -pauseVideoNeedAds: -> orig(参数强制 NO)  片头广告真正入口（v0.6.3 新增）
+@interface QADSplashSDK : NSObject
+- (BOOL)isQADSplashEnabled;
+@end
+@interface QADSplashWindow : UIWindow
+- (void)setSplashViewController:(id)vc;
+@end
+@interface QADPauseModel : NSObject
+- (void)setPauseAdItem:(id)item;
+@end
+@interface QADInsideAdxPauseItemView : UIView
+- (void)setAdxPauseItem:(id)item;
+@end
+@interface QNBQQPlayerPlugin : NSObject
+- (BOOL)pauseVideoNeedAds:(BOOL)needAds;
+@end
+@interface QADInsideVideoPauseItemView : UIView
+@end
+@interface QMTADSplitBelowPlayerView : UIView
+@end

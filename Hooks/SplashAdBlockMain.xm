@@ -2183,7 +2183,7 @@ static inline double splash_adblock_zhiboElapsed(void) {
     if (splash_adblock_enabled() && splash_adblock_isTencentVideo()) {
         static dispatch_once_t once;
         dispatch_once(&once, ^{
-            splash_adblock_log(@"[tx][BLOCK] QNBQQPlayerPlugin pauseVideoNeedAds: orig=%d -> force NO", needAds);
+            splash_adblock_log([NSString stringWithFormat:@"[tx][BLOCK] QNBQQPlayerPlugin pauseVideoNeedAds: orig=%d -> force NO", needAds]);
         });
         return %orig(NO);
     }

@@ -142,10 +142,7 @@
 @end
 @interface QMTADSplitBelowPlayerView : UIView
 @end
-// v0.6.6：v0.6.5 精准 dump 实证的片头广告判定开关（官方"无广告"判定型，同京东 canShowLaunchADView）
-@interface QADViewController : UIViewController
-- (BOOL)enableVideoAdPlay;
-@end
-@interface QADSDKConfigUtils : NSObject
-+ (BOOL)enableAdInPlayMode:(id)mode adType:(id)adType;
-@end
+// v0.6.7 回退：QADViewController enableVideoAdPlay / QADSDKConfigUtils enableAdInPlayMode:adType:
+// 两条改判 NO 的 hook 导致腾讯视频启动几秒内闪退（v0.6.6 真机实证），已移除。
+// 教训：这两个不是京东 canShowLaunchADView 那种纯查询开关，而是参与播放器/SDK 状态机，
+// 改判 NO 会破坏内部流程 → 闪退。片头广告改走视图层或更保守方案，不再碰这两个判定。

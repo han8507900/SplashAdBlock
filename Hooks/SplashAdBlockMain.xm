@@ -4,7 +4,7 @@
 #import "SplashAdBlockPrivate.h"
 
 // ============================================================================
-// 通用屏蔽插件（v0.6.6）
+// 通用屏蔽插件（v0.6.7）
 //
 // 已精准适配（v0.5.1 之前的屏蔽逻辑一行未改）：
 //  · 掌盟 com.tencent.ied.app.lolbible —— 广点通 GDT 开屏（透明化）
@@ -37,11 +37,10 @@
 //                                        root=BDNCSplashAdvertiseViewController）沉底 + 关交互，
 //                                        不动 alpha 保曝光；启动期 15s 拦摇一摇离站 openURL
 //                                        跳淘宝（v0.6.1 定版）
-//  · 腾讯视频 com.tencent.live4iphone      —— v0.6.6 验证中：开屏已真机确认消失；v0.6.5 dump
-//                                        找到官方判定开关 enableVideoAdPlay，本版改判 NO 去片头广告
-//                                        吞 VC 注入）；v0.6.2 两条 setter 与 v0.6.3 的
-//                                        pauseVideoNeedAds: 真机从未命中；v0.6.4 已定位当前版本
-//                                        片头广告 VC 链，v0.6.5 精准 dump 这些类的方法签名。
+//  · 腾讯视频 com.tencent.live4iphone      —— v0.6.7 紧急回退：开屏已真机确认消失（保留）；
+//                                        v0.6.6 的 enableVideoAdPlay / enableAdInPlayMode 改判
+//                                        NO 导致启动闪退，本版整体移除，片头广告暂不拦截，
+//                                        先恢复稳定，后续换视图层或更保守方案。
 //
 // v0.6.4 腾讯视频（v0.6.3 真机日志：仍只有 QADSplashWindow 命中，pauseVideoNeedAds:
 //                   和两个 PROBE 视图类均未出现 —— 竞品 dylib 的 hook 表已过时）：
@@ -387,7 +386,7 @@ static BOOL splash_adblock_isTencentVideo(void) {
 }
 
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.6.6"
+#define SPLASH_ADBLOCK_VERSION @"0.6.7"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -399,7 +398,7 @@ static BOOL splash_adblock_isTencentVideo(void) {
 //          小度 v0.5.8 诊断→v0.5.9 压制验证→v0.6.0 定版（压制逻辑保留，日志关掉）；
 //          百度网盘 v0.6.0 诊断→v0.6.1 压制验证→v0.6.2 定版（压制逻辑保留，日志关掉）；
 //          腾讯视频 v0.6.2 开屏验证通过→v0.6.3/0.6.4 片头 hook 未命中→v0.6.5 精准 dump
-//          →v0.6.6 官方判定 hook 验证中（与小翼管家并存：沙盒独立、各写各的日志；
+//          →v0.6.6 官方判定 hook 致闪退→v0.6.7 回退（与小翼管家并存：沙盒独立、各写各的日志；
 //          定版后必须移出白名单并删探针）。
 static BOOL splash_adblock_logEnabled(void) {
     NSString *bundle = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
@@ -1557,11 +1556,10 @@ static void splash_adblock_wpInstallSplashHook(void) {
 // "展示失败"，开屏计时器不启动，App 卡在黑屏（v0.4.9 教训）。
 #pragma mark - 腾讯视频 v0.6.5 临时取证探针（定版必须整体移除）
 
-// v0.6.6：v0.6.5 精准 dump 命中官方"无广告"判定开关，本版落地：
-//   QADViewController -enableVideoAdPlay（BOOL，无参）→ YES 改判 NO（精准，同京东正解）
-//   QADSDKConfigUtils +enableAdInPlayMode:adType:（类方法，SDK 总开关）→ YES 改判 NO（双保险）
-// 两条都先调 %orig 保判定链；不动 alpha/层级、不掐 show/load/回调，不会卡播放。
-// 探针暂留一版验证命中，确认广告消失后下一版整体移除探针与日志。
+// v0.6.7 紧急回退：v0.6.6 依赖 dump 命令把 enableVideoAdPlay / enableAdInPlayMode 改判 NO，
+// 真机启动即闪退（日志停在 3s dump、两条 BLOCK 均未打印）——这两个判定参与播放器/SDK 状态机，
+// 不是京东那种纯查询开关，改判破坏内部流程。本版整体移除两条 hook，恢复开屏拦截，片头暂不拦。
+// 探针继续保留观察；片头广告后续换视图层或更保守方案。
 //
 // v0.6.4 真机日志已定位当前版本片头广告 VC 链：
 //   QADViewController → QADRootViewController(QADGestureView/QADRichMediaContainerView/
@@ -2391,40 +2389,13 @@ static inline double splash_adblock_zhiboElapsed(void) {
 }
 %end
 
-// v0.6.6：片头广告正解 —— 官方"无广告"判定（v0.6.5 精准 dump 实证，非猜）
-// QADViewController -enableVideoAdPlay：无参数 BOOL，语义"该广告 VC 是否播放视频广告"，
-// 3s 时类已注册（Logos 可稳定 hook），全表只在 QADViewController 出现。
-// 与京东 canShowLaunchADView 同构：先调 %orig 保住判定链，orig=YES（本要播）时改判 NO，
-// App 自己走无广告路径继续播正片；不动 alpha、不掐 show/load/回调，不会卡播放。
-%hook QADViewController
-- (BOOL)enableVideoAdPlay {
-    BOOL enable = %orig;
-    if (enable && splash_adblock_enabled() && splash_adblock_isTencentVideo()) {
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{
-            splash_adblock_log(@"[tx][BLOCK] QADViewController enableVideoAdPlay YES -> NO");
-        });
-        return NO;
-    }
-    return enable;
-}
-%end
-
-// 双保险：SDK 播放模式广告总开关（类方法）。若 VC 层判定换了入口，配置层再兜一道。
-// 先调 %orig 保链，YES 时改判 NO。
-%hook QADSDKConfigUtils
-+ (BOOL)enableAdInPlayMode:(id)mode adType:(id)adType {
-    BOOL enable = %orig;
-    if (enable && splash_adblock_enabled() && splash_adblock_isTencentVideo()) {
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{
-            splash_adblock_log(@"[tx][BLOCK] QADSDKConfigUtils enableAdInPlayMode:adType: YES -> NO");
-        });
-        return NO;
-    }
-    return enable;
-}
-%end
+// v0.6.7 紧急回退：v0.6.6 加的两条"官方判定" hook
+//   QADViewController -enableVideoAdPlay → NO
+//   QADSDKConfigUtils +enableAdInPlayMode:adType: → NO
+// 真机实证导致 App 启动几秒内闪退（日志停在 3s dump、无 25s dump，两条 BLOCK 均未打印）。
+// 教训：这两个不是京东 canShowLaunchADView 那种纯查询开关，而是参与播放器/SDK 状态机，
+// 改判 NO 破坏内部流程 → 闪退。已整体移除，片头广告恢复 v0.6.5 现状（不拦），
+// 后续改走视图层或更保守方案，不再碰这两个判定。
 
 #pragma mark - 小翼管家：开屏广告诊断探针（v0.5.5 临时，定版必须整体移除）
 

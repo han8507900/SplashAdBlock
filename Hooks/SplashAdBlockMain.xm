@@ -5,7 +5,12 @@
 #import "SplashAdBlockPrivate.h"
 
 // ============================================================================
-// 通用屏蔽插件（v0.7.2）
+// 通用屏蔽插件（v0.7.3）
+//
+// v0.7.3：新增央视频 com.cctv.yangshipin.app.iphone（第 15 个 App）—— 本版**只取证不屏蔽**：
+//         只读探针 [ysp] 记录窗口层级/视图树/VC/present/openURL 与广告相关类名和方法签名，
+//         启动后 30s 自动失效、日志总量封顶，不碰 alpha/hidden/level、不吞任何调用；
+//         拿到真机日志后下一版写精准 hook，定版时按铁律删探针、关日志。
 //
 // v0.7.2：统一诊断日志目录 —— 日志优先写 /var/mobile/Documents/SplashAdBlock_<tag>.log，
 //         与隐藏闹钟插件的 AxsHideAlarmPill.log 同目录，用户一处看全部插件日志；
@@ -371,8 +376,13 @@ static BOOL splash_adblock_isNetdisk(void) {
     return [b isEqualToString:@"com.baidu.netdisk"];
 }
 
+static BOOL splash_adblock_isYangshipin(void) {
+    NSString *b = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
+    return [b isEqualToString:@"com.cctv.yangshipin.app.iphone"];
+}
+
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.7.2"
+#define SPLASH_ADBLOCK_VERSION @"0.7.3"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -388,8 +398,9 @@ static BOOL splash_adblock_isNetdisk(void) {
 //          v0.6.9 竞品 dylib 随包附带、主插件退出腾讯视频注入；
 //          v0.7.1 腾讯视频整段移除；小翼管家真机确认无广告，日志全部关掉。
 static BOOL splash_adblock_logEnabled(void) {
-    // v0.7.1：所有 App 均已定版，日志全关（无诊断 App）。
-    return NO;
+    // v0.7.3：央视频诊断中，临时开日志；其余 14 个 App 全部定版不写日志。
+    // 定版后必须改回 NO（或其它新诊断 App）。
+    return splash_adblock_isYangshipin();
 }
 
 // 本次会话的唯一标志（版本号 + 启动时间戳），进程内只生成一次。
@@ -417,6 +428,7 @@ static NSString *splash_adblock_logTag(void) {
     if ([bundle isEqualToString:@"com.xiachufang.recipe"]) tag = @"xiachufang";
     if ([bundle isEqualToString:@"com.feng.New.WPForumClient"]) tag = @"weiphone";
     if ([bundle isEqualToString:@"com.zhihu.ios"]) tag = @"zhihu";   // 末段 ios 太通用
+    if ([bundle isEqualToString:@"com.cctv.yangshipin.app.iphone"]) tag = @"ysp"; // 末段 iphone 太通用
     return tag;
 }
 
@@ -1571,11 +1583,20 @@ static void splash_adblock_zhStartProtection(void);
 static void splash_adblock_xdCheckWindow(UIWindow *w);
 static void splash_adblock_xdStartProtection(void);
 static BOOL splash_adblock_xdShouldBlockURL(NSURL *url);
+// 央视频只读诊断探针前向声明（v0.7.3：定版时整段删除）
+static void splash_adblock_yspStartProbe(void);
+static void splash_adblock_yspOnWindowAdded(UIWindow *w, UIView *sub);
+static void splash_adblock_yspOnRootVC(UIWindow *w);
+static void splash_adblock_yspOnVC(UIViewController *vc);
+static void splash_adblock_yspOnPresent(UIViewController *vc);
+static void splash_adblock_yspOnURL(NSURL *url, NSString *kind);
 
 %hook UIWindow
 - (void)didAddSubview:(UIView *)subview {
     %orig;
     if (!subview) return;
+    // 央视频：只记录新增子视图类名，不改 UI、不 return（其余 App 分支照常执行）
+    if (splash_adblock_isYangshipin()) splash_adblock_yspOnWindowAdded(self, subview);
     // 小翼管家：广告 window（root=ESLaunchAdController）刚加子视图时同步压制。
     if (splash_adblock_isTYGQ()) {
         splash_adblock_tyCheckWindow(self);
@@ -1616,6 +1637,7 @@ static BOOL splash_adblock_xdShouldBlockURL(NSURL *url);
 // 这里在 root 就位的当下同步压制，早于首帧；对其他 App 只多一次 bundle 字符串比较。
 - (void)setRootViewController:(UIViewController *)rootViewController {
     %orig;
+    if (splash_adblock_isYangshipin()) splash_adblock_yspOnRootVC(self);
     if (splash_adblock_isZhihu()) splash_adblock_zhCheckWindow(self);
     if (splash_adblock_isXiaodu()) splash_adblock_xdCheckWindow(self);
     if (splash_adblock_isNetdisk()) splash_adblock_ndCheckWindow(self);
@@ -1624,6 +1646,7 @@ static BOOL splash_adblock_xdShouldBlockURL(NSURL *url);
 
 %hook UIApplication
 - (BOOL)openURL:(NSURL *)url {
+    if (splash_adblock_isYangshipin()) splash_adblock_yspOnURL(url, @"openURL");
     if (splash_adblock_ndShouldBlockURL(url)) {
         splash_adblock_log([NSString stringWithFormat:@"[nd][shield] block openURL:%@", url.absoluteString]);
         return NO;
@@ -1640,6 +1663,7 @@ static BOOL splash_adblock_xdShouldBlockURL(NSURL *url);
 }
 - (void)openURL:(NSURL *)url options:(NSDictionary<NSString *, id> *)options
         completionHandler:(void (^)(BOOL success))completion {
+    if (splash_adblock_isYangshipin()) splash_adblock_yspOnURL(url, @"openURL-options");
     if (splash_adblock_ndShouldBlockURL(url)) {
         splash_adblock_log([NSString stringWithFormat:@"[nd][shield] block openURL-options:%@", url.absoluteString]);
         if (completion) completion(NO);
@@ -1999,6 +2023,9 @@ static inline double splash_adblock_zhiboElapsed(void) {
 
     if (!splash_adblock_enabled()) return;
 
+    // 央视频：只记录被 present 的 VC 类名和视图树，不拦 present（不吞任何调用）
+    if (splash_adblock_isYangshipin() && vc) splash_adblock_yspOnPresent(vc);
+
     // ---- 闪联评分弹窗 ----
     if (splash_adblock_isShanlian()) {
         if (!vc) return;
@@ -2070,6 +2097,9 @@ static inline double splash_adblock_zhiboElapsed(void) {
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     NSString *cls = NSStringFromClass([self class]);
+
+    // 央视频：只记录 VC 类名/所在 window，不 fade、不 dismiss
+    if (splash_adblock_isYangshipin()) splash_adblock_yspOnVC(self);
 
     // ---- 直播吧：命中广告特征 VC -> 事件驱动兜底（一次性延迟补刀） ----
     if (splash_adblock_zhiboProbeActive()) {
@@ -2355,6 +2385,206 @@ static void splash_adblock_zhStartProtection(void) {
 // v0.5.7：以上诊断探针（窗口快照 / 类名方法签名 dump / 三个事件钩子接入）已按铁律整体移除，
 // 知乎改为上面的事件驱动 + 有限 tick 压制，不再每次启动跑诊断、写无用文件。
 
+#pragma mark - 央视频：只读诊断探针（v0.7.3，仅取证不改 UI；定版时整段删除）
+
+// 设计约束（项目铁律）：不吞任何调用、不改 alpha/hidden/windowLevel、不常驻轮询。
+//  · 只用现有 UIWindow/UIApplication/UIViewController 钩子的事件入口，不新增观察者；
+//  · 启动后 30s 自动失效，11 次一次性 tick，日志总量封顶 700 行、各类事件单独封顶；
+//  · objc_copyClassList / class_copyMethodList 全部配对 free；
+//  · block 只捕获 NSString/NSNumber，不捕获任何 VC，随 tick 执行完即释放。
+static NSTimeInterval splash_adblock_yspLaunchTime = 0;
+static NSInteger splash_adblock_yspLogLines = 0;
+static NSInteger splash_adblock_yspAddCount = 0;
+static NSInteger splash_adblock_yspVCCount = 0;
+static NSInteger splash_adblock_yspPresentCount = 0;
+static NSInteger splash_adblock_yspURLCount = 0;
+static NSInteger splash_adblock_yspTickCount = 0;
+
+static BOOL splash_adblock_yspProbeActive(void) {
+    if (!splash_adblock_enabled() || !splash_adblock_isYangshipin()) return NO;
+    if (splash_adblock_yspLaunchTime <= 0) return NO;
+    NSTimeInterval elapsed = [[NSDate date] timeIntervalSince1970] - splash_adblock_yspLaunchTime;
+    if (elapsed < 0 || elapsed > 30.0) return NO;
+    return splash_adblock_yspLogLines < 700;
+}
+
+static void splash_adblock_yspLog(NSString *line) {
+    if (!splash_adblock_yspProbeActive()) return;
+    if (!line || line.length == 0) return;
+    splash_adblock_yspLogLines += 1;
+    splash_adblock_log(line);
+}
+
+// 广告相关类名关键词：覆盖国内常见 SDK + 央视频/总台自有命名 + 中文语义。
+// 不裸匹配 "ad"，避免把 Navigation / TabBar / Loading 等正常类全抓进来。
+static BOOL splash_adblock_yspNameLooksLikeAd(NSString *name) {
+    if (!name || name.length == 0) return NO;
+    NSString *lower = [name lowercaseString];
+    static NSArray *keys = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keys = @[@"splash", @"launchad", @"openscreen", @"openads", @"flashad",
+                 @"startupad", @"splashad", @"adview", @"adbanner", @"adpage",
+                 @"adsdk", @"admanager", @"adsplash", @"adcontainer", @"interstitial",
+                 @"csj", @"pangle", @"gdt", @"abu", @"ksad", @"kuaishou", @"sigmob",
+                 @"baiduad", @"bdad", @"cctvad", @"yspad", @"yangshipinad",
+                 @"popup", @"reward", @"广告", @"开屏", @"穿山甲"];
+    });
+    for (NSString *k in keys) {
+        if ([lower rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
+// 有限深度/有限行数的视图树 dump，避免日志爆炸。
+static void splash_adblock_yspDumpTree(UIView *v, NSInteger depth, NSMutableString *out, NSInteger *lines) {
+    if (!v || depth > 7 || *lines > 90) return;
+    CGRect f = v.frame;
+    NSString *pad = [@"" stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0];
+    [out appendFormat:@"%@%@ (%.0f,%.0f %.0fx%.0f) a=%.2f h=%d\n", pad,
+        NSStringFromClass([v class]), f.origin.x, f.origin.y, f.size.width, f.size.height,
+        v.alpha, v.hidden];
+    (*lines)++;
+    for (UIView *sub in v.subviews) splash_adblock_yspDumpTree(sub, depth + 1, out, lines);
+}
+
+// 窗口清单：level/alpha/root/frame 是判断「独立广告 window」还是「主 window 内广告层」的关键证据。
+static void splash_adblock_yspDumpWindows(NSString *when) {
+    if (!splash_adblock_yspProbeActive()) return;
+    NSMutableString *out = [NSMutableString string];
+    NSInteger lines = 0;
+    NSArray *wins = [[UIApplication sharedApplication] windows];
+    [out appendFormat:@"[ysp][WIN %@] count=%lu\n", when, (unsigned long)wins.count];
+    lines++;
+    for (UIWindow *w in wins) {
+        if (lines >= 60) break;
+        UIViewController *root = w.rootViewController;
+        NSString *rootName = NSStringFromClass([root class]) ?: @"(nil)";
+        [out appendFormat:@"[ysp][WIN %@] cls=%@ level=%.0f a=%.2f h=%d root=%@ frame=%@ key=%d\n",
+            when, NSStringFromClass([w class]) ?: @"(nil)", w.windowLevel, w.alpha, w.hidden,
+            rootName, NSStringFromCGRect(w.frame), w.isKeyWindow ? 1 : 0];
+        lines++;
+        if ([rootName isEqualToString:@"(nil)"]) continue;
+        if (splash_adblock_yspNameLooksLikeAd(rootName)) {
+            [out appendFormat:@"[ysp][TREE %@] root=%@\n", when, rootName];
+            lines++;
+            NSInteger treeLines = 0;
+            splash_adblock_yspDumpTree(root.view, 0, out, &treeLines);
+            lines += treeLines;
+        }
+    }
+    splash_adblock_yspLog(out);
+}
+
+// 一次性的类名/方法签名快照：拿到 SDK 真实类名，下一版才能精准 hook（不猜类名）。
+static void splash_adblock_yspDumpAdClasses(void) {
+    if (!splash_adblock_yspProbeActive()) return;
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    if (!classes) return;
+    NSMutableString *out = [NSMutableString string];
+    NSInteger lines = 0;
+    for (unsigned int i = 0; i < count; i++) {
+        if (lines >= 120) break;
+        NSString *name = [NSString stringWithUTF8String:class_getName(classes[i])];
+        if (!splash_adblock_yspNameLooksLikeAd(name)) continue;
+        [out appendFormat:@"[ysp][CLASS] %@\n", name];
+        lines++;
+        unsigned int mcount = 0;
+        Method *methods = class_copyMethodList(classes[i], &mcount);
+        if (methods) {
+            NSInteger shown = 0;
+            for (unsigned int j = 0; j < mcount && shown < 12; j++) {
+                [out appendFormat:@"[ysp][METHOD] %@ %@\n", name,
+                    NSStringFromSelector(method_getName(methods[j]))];
+                shown++;
+                lines++;
+            }
+            free(methods);   // 配对 class_copyMethodList
+        }
+    }
+    free(classes);           // 配对 objc_copyClassList
+    if (lines > 0) splash_adblock_yspLog(out);
+}
+
+static void splash_adblock_yspOnWindowAdded(UIWindow *w, UIView *sub) {
+    if (!splash_adblock_yspProbeActive() || !w || !sub) return;
+    if (splash_adblock_yspAddCount >= 30) return;
+    splash_adblock_yspAddCount++;
+    NSString *subName = NSStringFromClass([sub class]) ?: @"(nil)";
+    splash_adblock_yspLog([NSString stringWithFormat:
+        @"[ysp][add #%ld] win=%@ level=%.0f sub=%@ frame=%@",
+        (long)splash_adblock_yspAddCount, NSStringFromClass([w class]) ?: @"(nil)",
+        w.windowLevel, subName, NSStringFromCGRect(sub.frame)]);
+    if (splash_adblock_yspNameLooksLikeAd(subName)) {
+        NSMutableString *out = [NSMutableString string];
+        NSInteger lines = 0;
+        splash_adblock_yspDumpTree(sub, 0, out, &lines);
+        splash_adblock_yspLog(out);
+    }
+}
+
+static void splash_adblock_yspOnRootVC(UIWindow *w) {
+    if (!splash_adblock_yspProbeActive() || !w) return;
+    splash_adblock_yspLog([NSString stringWithFormat:@"[ysp][root] win=%@ level=%.0f root=%@",
+        NSStringFromClass([w class]) ?: @"(nil)", w.windowLevel,
+        NSStringFromClass([w.rootViewController class]) ?: @"(nil)"]);
+}
+
+static void splash_adblock_yspOnVC(UIViewController *vc) {
+    if (!splash_adblock_yspProbeActive() || !vc) return;
+    if (splash_adblock_yspVCCount >= 80) return;
+    splash_adblock_yspVCCount++;
+    NSString *name = NSStringFromClass([vc class]) ?: @"(nil)";
+    splash_adblock_yspLog([NSString stringWithFormat:@"[ysp][vc #%ld] %@ title=%@ win=%@",
+        (long)splash_adblock_yspVCCount, name, vc.title ?: @"",
+        NSStringFromClass([vc.view.window class]) ?: @"(nil)"]);
+    if (splash_adblock_yspNameLooksLikeAd(name)) {
+        NSMutableString *out = [NSMutableString string];
+        NSInteger lines = 0;
+        splash_adblock_yspDumpTree(vc.view, 0, out, &lines);
+        splash_adblock_yspLog(out);
+    }
+}
+
+static void splash_adblock_yspOnPresent(UIViewController *vc) {
+    if (!splash_adblock_yspProbeActive() || !vc) return;
+    if (splash_adblock_yspPresentCount >= 20) return;
+    splash_adblock_yspPresentCount++;
+    NSString *name = NSStringFromClass([vc class]) ?: @"(nil)";
+    splash_adblock_yspLog([NSString stringWithFormat:@"[ysp][present #%ld] %@ title=%@",
+        (long)splash_adblock_yspPresentCount, name, vc.title ?: @""]);
+    NSMutableString *out = [NSMutableString string];
+    NSInteger lines = 0;
+    splash_adblock_yspDumpTree(vc.view, 0, out, &lines);
+    splash_adblock_yspLog(out);
+}
+
+static void splash_adblock_yspOnURL(NSURL *url, NSString *kind) {
+    if (!splash_adblock_yspProbeActive() || !url) return;
+    if (splash_adblock_yspURLCount >= 30) return;
+    splash_adblock_yspURLCount++;
+    splash_adblock_yspLog([NSString stringWithFormat:@"[ysp][url #%ld %@] %@",
+        (long)splash_adblock_yspURLCount, kind, url.absoluteString ?: @"(nil)"]);
+}
+
+static void splash_adblock_yspStartProbe(void) {
+    if (!splash_adblock_enabled() || !splash_adblock_isYangshipin()) return;
+    splash_adblock_yspLaunchTime = [[NSDate date] timeIntervalSince1970];
+    splash_adblock_yspLog(@"[ysp] probe started (read-only, no UI change, 30s cap)");
+    splash_adblock_yspDumpAdClasses();
+    // 11 次一次性 tick，覆盖开屏期；不新增 NSTimer / CADisplayLink / 常驻观察者。
+    NSArray *ticks = @[@0.1, @0.4, @0.8, @1.2, @2.0, @3.0, @5.0, @8.0, @12.0, @18.0, @25.0];
+    for (NSNumber *t in ticks) {
+        NSString *tag = [NSString stringWithFormat:@"t%@", t];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t.doubleValue * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!splash_adblock_yspProbeActive()) return;
+            splash_adblock_yspTickCount++;
+            splash_adblock_yspDumpWindows(tag);
+        });
+    }
+}
 
 %ctor {
     @autoreleasepool {
@@ -2380,5 +2610,6 @@ static void splash_adblock_zhStartProtection(void) {
         splash_adblock_zhStartProtection(); // 知乎：压制 ZHADSDK 开屏 window（7 次兜底自停）
         splash_adblock_xdStartProtection(); // 小度：压制开屏 window + 启动期 15s 摇一摇 shield
         splash_adblock_ndStartProtection(); // 百度网盘：压制开屏 window + 启动期 15s 摇一摇 shield
+        splash_adblock_yspStartProbe();     // 央视频：只读诊断探针，30s 自停、不改 UI
     }
 }

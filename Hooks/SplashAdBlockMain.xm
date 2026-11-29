@@ -4,7 +4,7 @@
 #import "SplashAdBlockPrivate.h"
 
 // ============================================================================
-// 通用屏蔽插件（v0.6.4）
+// 通用屏蔽插件（v0.6.5）
 //
 // 已精准适配（v0.5.1 之前的屏蔽逻辑一行未改）：
 //  · 掌盟 com.tencent.ied.app.lolbible —— 广点通 GDT 开屏（透明化）
@@ -37,10 +37,10 @@
 //                                        root=BDNCSplashAdvertiseViewController）沉底 + 关交互，
 //                                        不动 alpha 保曝光；启动期 15s 拦摇一摇离站 openURL
 //                                        跳淘宝（v0.6.1 定版）
-//  · 腾讯视频 com.tencent.live4iphone      —— v0.6.4 取证中：开屏已真机确认消失（QADSplashWindow
+//  · 腾讯视频 com.tencent.live4iphone      —— v0.6.5 取证中：开屏已真机确认消失（QADSplashWindow
 //                                        吞 VC 注入）；v0.6.2 两条 setter 与 v0.6.3 的
-//                                        pauseVideoNeedAds: 真机从未命中，本版一次性 dump
-//                                        当前版本的广告类名/方法签名，定位片头真实入口。
+//                                        pauseVideoNeedAds: 真机从未命中；v0.6.4 已定位当前版本
+//                                        片头广告 VC 链，v0.6.5 精准 dump 这些类的方法签名。
 //
 // v0.6.4 腾讯视频（v0.6.3 真机日志：仍只有 QADSplashWindow 命中，pauseVideoNeedAds:
 //                   和两个 PROBE 视图类均未出现 —— 竞品 dylib 的 hook 表已过时）：
@@ -386,7 +386,7 @@ static BOOL splash_adblock_isTencentVideo(void) {
 }
 
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.6.4"
+#define SPLASH_ADBLOCK_VERSION @"0.6.5"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -397,8 +397,9 @@ static BOOL splash_adblock_isTencentVideo(void) {
 //          知乎 v0.5.6 诊断→v0.5.7 压制验证→v0.5.8 定版（压制逻辑保留，日志关掉）；
 //          小度 v0.5.8 诊断→v0.5.9 压制验证→v0.6.0 定版（压制逻辑保留，日志关掉）；
 //          百度网盘 v0.6.0 诊断→v0.6.1 压制验证→v0.6.2 定版（压制逻辑保留，日志关掉）；
-//          腾讯视频 v0.6.2 开屏验证通过→v0.6.3 片头 hook 未命中→v0.6.4 取证中（与小翼管家
-//          并存：沙盒独立、各写各的日志；定版后必须移出白名单并删探针）。
+//          腾讯视频 v0.6.2 开屏验证通过→v0.6.3 片头 hook 未命中→v0.6.4 VC 链取证→
+//          v0.6.5 精准方法签名取证（与小翼管家并存：沙盒独立、各写各的日志；
+//          定版后必须移出白名单并删探针）。
 static BOOL splash_adblock_logEnabled(void) {
     NSString *bundle = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
     return [bundle isEqualToString:@"com.chinatelecom.tygq"]
@@ -1553,12 +1554,17 @@ static void splash_adblock_wpInstallSplashHook(void) {
 // 窗口级同步处理：比任何 tick 都早（UIKit 加完子视图、绘制首帧之前）。
 // v0.5.0：这里**只调层级（沉底），绝不改 alpha** —— 提前 alpha=0 会被优量汇判成
 // "展示失败"，开屏计时器不启动，App 卡在黑屏（v0.4.9 教训）。
-#pragma mark - 腾讯视频 v0.6.4 临时取证探针（定版必须整体移除）
+#pragma mark - 腾讯视频 v0.6.5 临时取证探针（定版必须整体移除）
 
-// v0.6.3 真机日志：pauseVideoNeedAds: 与两个 PROBE 视图类从未命中 → 当前版本片头广告
-// 不是竞品 dylib 那套类。本版一次性取证：类名/方法签名 dump + 事件日志。
-// 严格封顶：类 dump 2 次(3s/25s)+首次广告事件补 1 次；VC 40 条、present 40 条、
-// 加子视图 80 条、dump 300 行；180s 后自动失效；无 NSTimer/观察者/常驻轮询。
+// v0.6.4 真机日志已定位当前版本片头广告 VC 链：
+//   QADViewController → QADRootViewController(QADGestureView/QADRichMediaContainerView/
+//   QADMediaAdContainSuperView) → QADMediaAdViewController(QADMediaAdContainView) /
+//   QADRichMediaAdViewController；落地页 KMMAdapterWebViewController。
+// 但 v0.6.4 全量 dump 取前 150 个类被截断，恰好漏掉这些 VC 的方法签名。
+// v0.6.5 改为**精准 dump**：只 dump 这 11 个类 + 所有 QAD*Manager/SDK/Config 类，
+// 每个类全部实例方法与类方法都打出来（不再按关键字过滤截断）。
+// 严格封顶：类 dump 3 次(3s/25s/首次广告事件)，dump 600 行；VC 40 条、present 40 条、
+// 加子视图 80 条；180s 后自动失效；无 NSTimer/观察者/常驻轮询。
 static NSTimeInterval splash_adblock_txLaunchTime = 0;
 static NSInteger splash_adblock_txDumpLines = 0;
 static NSInteger splash_adblock_txVCLines = 0;
@@ -1583,46 +1589,59 @@ static BOOL splash_adblock_txNameLooksLikeAd(NSString *n) {
     return NO;
 }
 
+// 精准 dump 单个类的全部实例方法 + 类方法（配对 free）
+static void splash_adblock_txDumpOne(Class c, NSString *name, NSString *tag) {
+    if (!c || splash_adblock_txDumpLines >= 600) return;
+    NSMutableArray *im = [NSMutableArray array];
+    unsigned int ic = 0;
+    Method *ims = class_copyMethodList(c, &ic);
+    for (unsigned j = 0; j < ic; j++) [im addObject:NSStringFromSelector(method_getName(ims[j]))];
+    if (ims) free(ims);
+    NSMutableArray *cm = [NSMutableArray array];
+    unsigned int cc = 0;
+    Method *cms = class_copyMethodList(object_getClass(c), &cc);
+    for (unsigned j = 0; j < cc; j++) [cm addObject:NSStringFromSelector(method_getName(cms[j]))];
+    if (cms) free(cms);
+    splash_adblock_log([NSString stringWithFormat:@"[tx][DUMP][%@] %@ | I:%@ | C:%@",
+                        tag, name, [im componentsJoinedByString:@","], [cm componentsJoinedByString:@","]]);
+    splash_adblock_txDumpLines++;
+}
+
 static void splash_adblock_txDumpClasses(NSString *tag) {
-    if (splash_adblock_txDumpLines >= 300) return;
+    if (splash_adblock_txDumpLines >= 600) return;
     @autoreleasepool {
+        // 1) v0.6.4 日志实证到的片头广告 VC/视图链，逐个全量 dump
+        NSArray *targets = @[
+            @"QADViewController", @"QADRootViewController", @"QADGestureViewController",
+            @"QADRichMediaAdViewController", @"QADMediaAdViewController",
+            @"QADBaseEventView", @"QADGestureView", @"QADRichMediaContainerView",
+            @"QADMediaAdContainSuperView", @"QADMediaAdContainView",
+            @"KMMAdapterWebViewController"
+        ];
+        for (NSString *n in targets) {
+            Class c = objc_getClass([n UTF8String]);
+            if (c) splash_adblock_txDumpOne(c, n, tag);
+        }
+        // 2) 广告管理/开关类：扫全部类，挑 QAD 开头且含 Manager/SDK/Config/Setting/Enable/Flag/Control
         unsigned int count = 0;
         Class *list = objc_copyClassList(&count);
         if (!list) return;
-        NSMutableArray *names = [NSMutableArray array];
-        for (int i = 0; i < count && names.count < 150; i++) {
+        NSInteger scanned = 0;
+        for (unsigned i = 0; i < count && scanned < 80 && splash_adblock_txDumpLines < 600; i++) {
             NSString *n = [NSString stringWithUTF8String:class_getName(list[i])];
-            if (splash_adblock_txNameLooksLikeAd(n)) [names addObject:n];
+            if ([n rangeOfString:@"QAD"].location == NSNotFound) continue;
+            BOOL hot = NO;
+            for (NSString *k in @[@"Manager", @"SDK", @"Config", @"Setting",
+                                 @"Enable", @"Flag", @"Switch", @"Control"]) {
+                if ([n rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                    hot = YES; break;
+                }
+            }
+            if (!hot) continue;
+            scanned++;
+            splash_adblock_txDumpOne(list[i], n, tag);
         }
         free(list);
-        for (NSString *n in names) {
-            if (splash_adblock_txDumpLines >= 300) break;
-            Class c = objc_getClass([n UTF8String]);
-            if (!c) continue;
-            unsigned int mc = 0;
-            Method *ms = class_copyMethodList(c, &mc);
-            NSMutableArray *hot = [NSMutableArray array];
-            NSMutableArray *other = [NSMutableArray array];
-            for (unsigned j = 0; j < mc; j++) {
-                NSString *sn = NSStringFromSelector(method_getName(ms[j]));
-                NSString *low = [sn lowercaseString];
-                BOOL interesting =
-                    ([low rangeOfString:@"ad"].location != NSNotFound &&
-                     [low rangeOfString:@"load"].location == NSNotFound) ||
-                    [low rangeOfString:@"pause"].location != NSNotFound ||
-                    [low rangeOfString:@"splash"].location != NSNotFound ||
-                    [low rangeOfString:@"need"].location != NSNotFound ||
-                    [low rangeOfString:@"enable"].location != NSNotFound ||
-                    [low rangeOfString:@"show"].location != NSNotFound;
-                if (interesting && hot.count < 8) [hot addObject:sn];
-                else if (other.count < 3) [other addObject:sn];
-            }
-            if (ms) free(ms);
-            [hot addObjectsFromArray:other];
-            splash_adblock_log([NSString stringWithFormat:@"[tx][DUMP][%@] %@ | %@",
-                                tag, n, [hot componentsJoinedByString:@","]]);
-            splash_adblock_txDumpLines++;
-        }
     }
 }
 

@@ -6,45 +6,50 @@
 @end
 
 // ============================================================================
-// 隐藏睡眠闹钟胶囊 · v9（v8 基础上的耗电/内存加固版）
+// 隐藏睡眠闹钟胶囊 + 锁屏播放器卡片 · v10（诊断版）
 //
-// v8 已经把"20ms 常驻全树扫描"改成 swizzle 事件驱动，方向是对的；v9 只做加固，
-// 不改变任何"隐藏哪些视图"的判定，视觉行为与 v8 一致（不闪现、大时间日期正常）。
+// v9 之前：闹钟胶囊已定版（事件驱动 swizzle，无常驻轮询、探测有上限、
+//          扫描有额度、默认不写日志），视觉行为稳定，本次一字未改。
 //
-// v9 修掉的 4 处（逐行审计发现）：
-//   ① 探测定时器**没有超时上限**：若 CSAdjunctItemView 一直不加载（用户不开睡眠模式、
-//      或将来系统改类名），1Hz 主队列 timer 会在 SpringBoard 里**永久运行**到重启。
-//      → 探测封顶 30 次（约 30s）后自我停止；之后改由「锁屏完成」事件驱动的一次性
-//        探测链（0.3s ×4）补装，依旧不常驻。
-//   ② 兜底全树扫描原来**每次锁屏都跑**，而 swizzle 装好后它纯属冗余。
-//      → 每个进程最多 3 次（AxsScanBudget），用完不再扫。
-//   ③ 扫描里每个节点都调 NSStringFromClass 分配一个 NSString。
-//      → 改用 object_getClassName 的 C 字符串 + strcmp，零分配。
-//   ④ 每次 SpringBoard 启动都重写日志文件（与"定版不产生日志文件"的既定规矩冲突）。
-//      → 编译期开关 AXS_DEBUG_LOG 默认 0：不写日志，并在启动时删除历史残留文件；
-//        需要排查时改成 1 重新编译即可（日志仍是固定单文件、每次启动截断，不累积）。
+// v10 新增：隐藏锁屏「正在播放」卡片（LockPlayerContainerView）。
+//   · 历史视图树 dump（AxsCoverSheetDump.txt）实证：卡片顶层容器是
+//     LockPlayerContainerView（含封面 LockPlayerArtworkContainerView、
+//     进度条 LHHNowPlayingProgressView、播放/暂停/切歌按钮）。
+//     隐藏这个容器 = 整张卡片消失；音频由媒体后端负责，隐藏 UI 不影响播放。
+//   · 手法与闹钟完全一致：swizzle 目标类的 setHidden: / didMoveToWindow: /
+//     layoutSubviews，强制 hidden=YES + alpha=0 + 关交互（事件驱动，零轮询）。
+//   · 诊断版 AXS_DEBUG_LOG=1：记录 swizzle 是否装上、命中次数、锁屏时播放器
+//     视图树（[player][hit] / [player][tree]），确认命中与无残留后定版关日志删探针。
 //
-// 内存审计结论（无泄漏）：class_copyMethodList 有对应 free；dispatch_source_t 在 ARC 下
-// 由 ARC 管理，cancel 后无残留；无全局可变集合；AxsHideTree 递归不分配；3 个 IMP 是常量。
-// 常驻的只有 1 个 Darwin 通知观察者（SpringBoard 生命周期内不摘除，属必要开销）。
+// 省电/内存纪律（与 v9 一致）：
+//   · 无 NSTimer/CADisplayLink/常驻全树扫描；探测 1Hz 但封顶 30 次自停，
+//     装好即停；兜底扫描额度 3 次；锁屏仅一次性补装/扫描。
+//   · class_copyMethodList 配对 free；无全局可变集合；命中日志有 24 条封顶；
+//     dump 有 40 条封顶。常驻仅 1 个 Darwin 通知观察者（必要开销）。
 // ============================================================================
 
 // 诊断日志：0 = 定版（不写文件 + 启动清残留）；1 = 排查用
-#define AXS_DEBUG_LOG 0
+#define AXS_DEBUG_LOG 1
 
 static NSString *const AxsLogPath = @"/var/mobile/Documents/AxsHideAlarmPill.log";
 
-static dispatch_source_t AxsProbeTimer = nil;   // 仅用于等待类加载，装好 swizzle 或超限即停
-static BOOL AxsSwizzled = NO;
+static dispatch_source_t AxsProbeTimer = nil;   // 仅等待懒加载类出现，装好或超限即停
 static int AxsProbeAttempts = 0;
-static BOOL AxsLoggedOnce = NO;
-static NSInteger AxsScanBudget = 3;             // 兜底扫描额度（每个进程最多 3 次）
+static NSInteger AxsScanBudget = 3;             // 兜底扫描额度（每进程最多 3 次）
 static int AxsScanCount = 0;
 
-// 原始实现保存
+// —— 闹钟胶囊：原始实现 + swizzle 标志 ——
+static BOOL AxsSwizzled = NO;
 static void (*AxsOrigSetHidden)(id, SEL, BOOL) = NULL;
 static void (*AxsOrigDidMove)(id, SEL) = NULL;
 static void (*AxsOrigLayout)(id, SEL) = NULL;
+
+// —— 锁屏播放器：原始实现 + swizzle 标志 ——
+static BOOL AxsPlayerSwizzled = NO;
+static void (*AxsPlayerOrigSetHidden)(id, SEL, BOOL) = NULL;
+static void (*AxsPlayerOrigDidMove)(id, SEL) = NULL;
+static void (*AxsPlayerOrigLayout)(id, SEL) = NULL;
+static int  AxsPlayerHitCount = 0;              // 命中日志封顶
 
 #if AXS_DEBUG_LOG
 static void AxsLog(NSString *line) {
@@ -70,23 +75,45 @@ static void AxsForceHideView(UIView *v) {
     if (v.userInteractionEnabled) v.userInteractionEnabled = NO;
 }
 
-// —— 被 swizzle 的方法实现（事件驱动，零轮询）——
-
+// —— 闹钟胶囊 swizzle 实现（事件驱动，零轮询）——
 static void AxsForcedSetHidden(id self, SEL _cmd, BOOL hidden) {
     if (AxsOrigSetHidden) AxsOrigSetHidden(self, _cmd, YES);
 }
-
 static void AxsForcedDidMove(id self, SEL _cmd) {
     if (AxsOrigDidMove) AxsOrigDidMove(self, _cmd);
     AxsForceHideView((UIView *)self);
 }
-
 static void AxsForcedLayout(id self, SEL _cmd) {
     if (AxsOrigLayout) AxsOrigLayout(self, _cmd);
     AxsForceHideView((UIView *)self);
 }
 
-// 判断类自身是否实现了某方法（不含继承）
+// —— 锁屏播放器 swizzle 实现（命中写诊断日志，24 条封顶）——
+static void AxsPlayerHitLog(id self, const char *method) {
+#if AXS_DEBUG_LOG
+    if (AxsPlayerHitCount < 24) {
+        AxsPlayerHitCount++;
+        AXS_LOG(@"[player][hit] %s cls=%s #%d", method,
+                object_getClassName(self) ?: "?", AxsPlayerHitCount);
+    }
+#endif
+}
+static void AxsPlayerForcedSetHidden(id self, SEL _cmd, BOOL hidden) {
+    if (AxsPlayerOrigSetHidden) AxsPlayerOrigSetHidden(self, _cmd, YES);
+    AxsPlayerHitLog(self, "setHidden");
+}
+static void AxsPlayerForcedDidMove(id self, SEL _cmd) {
+    if (AxsPlayerOrigDidMove) AxsPlayerOrigDidMove(self, _cmd);
+    AxsForceHideView((UIView *)self);
+    AxsPlayerHitLog(self, "didMoveToWindow");
+}
+static void AxsPlayerForcedLayout(id self, SEL _cmd) {
+    if (AxsPlayerOrigLayout) AxsPlayerOrigLayout(self, _cmd);
+    AxsForceHideView((UIView *)self);
+    AxsPlayerHitLog(self, "layoutSubviews");
+}
+
+// 判断类自身是否实现某方法（不含继承）
 static BOOL AxsClassOwnsMethod(Class cls, SEL sel) {
     unsigned int n = 0;
     Method *list = class_copyMethodList(cls, &n);
@@ -112,7 +139,7 @@ static void AxsOverrideMethod(Class cls, SEL sel, IMP newImp, void **origOut) {
     }
 }
 
-// ★ 省电关键：停止探测定时器（异步 cancel，避免在 handler 内取消自身）
+// ★ 停止探测定时器（异步 cancel，避免 handler 内取消自身）
 static void AxsStopProbeTimer(void) {
     if (!AxsProbeTimer) return;
     dispatch_source_t t = AxsProbeTimer;
@@ -122,18 +149,17 @@ static void AxsStopProbeTimer(void) {
     });
 }
 
-// —— 超时上限：类一直不出现时定时器必须自停，不能永久 1Hz 空转 ——
 #define AXS_PROBE_MAX 30
 
-// —— 一次性兜底扫描（额度制，非轮询）——
-
-// 用 C 字符串比较，避免每个节点一次 NSString 分配
+// 类名判定用 C 字符串，避免每节点一次 NSString 分配。
+// 闹钟三目标 + 锁屏播放器顶层容器。
 static BOOL AxsIsTargetView(UIView *v) {
     const char *n = object_getClassName(v);
     if (!n) return NO;
     return strcmp(n, "CSAdjunctItemView") == 0 ||
            strcmp(n, "CSRemoteContentInlineView") == 0 ||
-           strcmp(n, "_UIRemoteView") == 0;
+           strcmp(n, "_UIRemoteView") == 0 ||
+           strcmp(n, "LockPlayerContainerView") == 0;
 }
 
 static int AxsHideTree(UIView *v) {
@@ -150,36 +176,48 @@ static int AxsHideTree(UIView *v) {
     return n;
 }
 
-static void AxsScanOnce(void) {
-    if (AxsScanBudget <= 0) return;      // 额度用完：swizzle 已在拦，无需再扫
-    AxsScanBudget--;
-    AxsScanCount++;
-
+static UIWindow *AxsFindCoverWindow(void) {
     UIApplication *app = [UIApplication sharedApplication];
-    UIWindow *cover = nil;
     for (UIScene *sc in app.connectedScenes) {
         if (![sc isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *w in ((UIWindowScene *)sc).windows) {
             if (w.hidden) continue;
             const char *wc = object_getClassName(w);
-            if (wc && strstr(wc, "CoverSheet") != NULL) {
-                cover = w;
-                break;
-            }
+            if (wc && strstr(wc, "CoverSheet") != NULL) return w;
         }
-        if (cover) break;
     }
+    return nil;
+}
+
+static void AxsScanOnce(void) {
+    if (AxsScanBudget <= 0) return;
+    AxsScanBudget--;
+    AxsScanCount++;
+
+    UIWindow *cover = AxsFindCoverWindow();
     if (!cover) return;
 
     int hidden = AxsHideTree(cover);
-    if (!AxsLoggedOnce) {
-        AxsLoggedOnce = YES;
-        AXS_LOG(@"=== one-shot scan#%d hidden=%d (budget left %ld) ===",
-                AxsScanCount, hidden, (long)AxsScanBudget);
-    }
+    AXS_LOG(@"=== scan#%d hidden=%d (budget left %ld) ===",
+            AxsScanCount, hidden, (long)AxsScanBudget);
 }
 
-// 一旦 CSAdjunctItemView 类出现，装 swizzle 并立即停掉定时器
+#if AXS_DEBUG_LOG
+// 诊断专用：锁屏时dump播放器相关视图，确认是否还有其它类需要处理。40 条封顶。
+static int AxsPlayerDumpCount = 0;
+static void AxsDumpPlayerTree(UIView *v, int depth) {
+    if (!v || AxsPlayerDumpCount >= 40) return;
+    const char *n = object_getClassName(v);
+    if (n && (strstr(n, "Player") || strstr(n, "NowPlaying") || strstr(n, "LHH"))) {
+        AxsPlayerDumpCount++;
+        AXS_LOG(@"[player][tree] d=%d %s hidden=%d alpha=%.2f",
+                depth, n, v.hidden, v.alpha);
+    }
+    for (UIView *sub in v.subviews) AxsDumpPlayerTree(sub, depth + 1);
+}
+#endif
+
+// 一旦闹钟类出现，装闹钟 swizzle
 static void AxsInstallSwizzleIfReady(void) {
     if (AxsSwizzled) return;
     Class cls = objc_getClass("CSAdjunctItemView");
@@ -193,24 +231,45 @@ static void AxsInstallSwizzleIfReady(void) {
                       (void **)&AxsOrigLayout);
 
     AxsSwizzled = YES;
-    AXS_LOG(@"=== swizzle installed -> probe timer STOPPED (zero polling) ===");
-    AxsStopProbeTimer();
+    AXS_LOG(@"=== [alarm] swizzle installed ===");
 }
 
-// 定时器每次 fire：先试装，装不上就计数，满 30 次自停
+// 一旦播放器类出现，装播放器 swizzle
+static void AxsInstallPlayerSwizzleIfReady(void) {
+    if (AxsPlayerSwizzled) return;
+    Class cls = objc_getClass("LockPlayerContainerView");
+    if (!cls) return;
+
+    AxsOverrideMethod(cls, @selector(setHidden:), (IMP)AxsPlayerForcedSetHidden,
+                      (void **)&AxsPlayerOrigSetHidden);
+    AxsOverrideMethod(cls, @selector(didMoveToWindow), (IMP)AxsPlayerForcedDidMove,
+                      (void **)&AxsPlayerOrigDidMove);
+    AxsOverrideMethod(cls, @selector(layoutSubviews), (IMP)AxsPlayerForcedLayout,
+                      (void **)&AxsPlayerOrigLayout);
+
+    AxsPlayerSwizzled = YES;
+    AXS_LOG(@"=== [player] swizzle installed -> LockPlayerContainerView ===");
+}
+
+static BOOL AxsAllSwizzled(void) {
+    return AxsSwizzled && AxsPlayerSwizzled;
+}
+
+// 定时器每次 fire：两套都试装；都装好即停，或满 30 次自停
 static void AxsProbeTick(void) {
-    if (AxsSwizzled) { AxsStopProbeTimer(); return; }
-    AxsInstallSwizzleIfReady();
-    if (AxsSwizzled) return;
+    if (!AxsSwizzled) AxsInstallSwizzleIfReady();
+    if (!AxsPlayerSwizzled) AxsInstallPlayerSwizzleIfReady();
+    if (AxsAllSwizzled()) { AxsStopProbeTimer(); return; }
     if (++AxsProbeAttempts >= AXS_PROBE_MAX) {
-        AXS_LOG(@"=== probe give-up after %d attempts (class never loaded) ===", AXS_PROBE_MAX);
+        AXS_LOG(@"=== probe give-up after %d (alarm=%d player=%d) ===",
+                AXS_PROBE_MAX, AxsSwizzled, AxsPlayerSwizzled);
         AxsStopProbeTimer();
     }
 }
 
-// 低频探测定时器：仅在启动初期等待懒加载类出现（有上限，见 AXS_PROBE_MAX）
+// 低频探测定时器：仅在启动初期等待懒加载类出现（有上限）
 static void AxsStartProbe(void) {
-    if (AxsProbeTimer || AxsSwizzled) return;
+    if (AxsProbeTimer || AxsAllSwizzled()) return;
     AxsProbeTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                            dispatch_get_main_queue());
     dispatch_source_set_timer(AxsProbeTimer,
@@ -223,16 +282,16 @@ static void AxsStartProbe(void) {
     dispatch_resume(AxsProbeTimer);
 }
 
-// 事件驱动的补装探测：锁屏时若还没装上，用 4 次一次性 tick（0.3s 间隔）重试，
-// 不引入任何常驻 timer。装上后立刻补一次兜底扫描。
+// 锁屏事件驱动的补装：4 次一次性 tick（0.3s 间隔），不引入常驻 timer
 static void AxsProbeBurst(int remaining) {
-    if (AxsSwizzled || remaining <= 0) return;
-    AxsInstallSwizzleIfReady();
-    if (AxsSwizzled) {
-        AXS_LOG(@"=== swizzle installed via lock-event burst ===");
+    if (!AxsSwizzled) AxsInstallSwizzleIfReady();
+    if (!AxsPlayerSwizzled) AxsInstallPlayerSwizzleIfReady();
+    if (AxsAllSwizzled()) {
+        AXS_LOG(@"=== all swizzles installed via lock-event burst ===");
         AxsScanOnce();
         return;
     }
+    if (remaining <= 0) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         AxsProbeBurst(remaining - 1);
@@ -245,11 +304,16 @@ static void AxsOnLockComplete(CFNotificationCenterRef center, void *observer,
                               CFDictionaryRef userInfo) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if (AxsSwizzled) {
+        if (AxsAllSwizzled()) {
             AxsScanOnce();
         } else {
-            AxsProbeBurst(4);       // 类晚加载时靠事件重试，定时器已超限停掉也不影响
+            AxsProbeBurst(4);
         }
+#if AXS_DEBUG_LOG
+        // 诊断：dump 锁屏播放器视图树（播放音乐后锁屏才会出现）
+        UIWindow *cover = AxsFindCoverWindow();
+        if (cover) AxsDumpPlayerTree(cover, 0);
+#endif
     });
 }
 
@@ -259,13 +323,11 @@ static void AxsOnLockComplete(CFNotificationCenterRef center, void *observer,
     %orig;
 #if AXS_DEBUG_LOG
     [@"" writeToFile:AxsLogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    AXS_LOG(@"=== tweak v9 loaded (audited: bounded probe, budgeted scan) ===");
+    AXS_LOG(@"=== tweak v10 loaded (player DIAGNOSTIC build, debug=1) ===");
 #else
-    // 定版：不生成任何日志文件，并清掉历史残留（只删本插件自己的那个文件）
     [[NSFileManager defaultManager] removeItemAtPath:AxsLogPath error:nil];
 #endif
 
-    // 注册锁屏通知：仅在锁屏那一刻做一次性兜底
     CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(),
         NULL,
@@ -275,7 +337,6 @@ static void AxsOnLockComplete(CFNotificationCenterRef center, void *observer,
         CFNotificationSuspensionBehaviorDeliverImmediately
     );
 
-    // 1 秒后启动有上限的低频探测，等待懒加载类出现（装好即停，最多 30 次）
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
                    dispatch_get_main_queue(), ^{
         AxsStartProbe();

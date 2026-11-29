@@ -1564,6 +1564,9 @@ static void splash_adblock_wpInstallSplashHook(void) {
 // 窗口级同步处理：比任何 tick 都早（UIKit 加完子视图、绘制首帧之前）。
 // v0.5.0：这里**只调层级（沉底），绝不改 alpha** —— 提前 alpha=0 会被优量汇判成
 // "展示失败"，开屏计时器不启动，App 卡在黑屏（v0.4.9 教训）。
+// 腾讯视频竞品 hook 补装前向声明（v0.7.0：实现在文件后段，didAddSubview 事件驱动补装）
+static BOOL txHooksInstalled;
+static void tx_installCompetitorHooks(void);
 // 小翼管家开屏压制前向声明（v0.6.8：诊断完成，探针已移除，实现在文件后段）
 static void splash_adblock_tyCheckWindow(UIWindow *w);
 static void splash_adblock_tyStartProtection(void);

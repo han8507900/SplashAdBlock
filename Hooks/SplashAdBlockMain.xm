@@ -1566,7 +1566,7 @@ static void splash_adblock_wpInstallSplashHook(void) {
 // v0.5.0：这里**只调层级（沉底），绝不改 alpha** —— 提前 alpha=0 会被优量汇判成
 // "展示失败"，开屏计时器不启动，App 卡在黑屏（v0.4.9 教训）。
 // 腾讯视频竞品 hook 补装前向声明（v0.7.0：实现在文件后段，didAddSubview 事件驱动补装）
-static BOOL txHooksInstalled;
+static BOOL txHooksInstalled = NO;
 static void tx_installCompetitorHooks(void);
 // 小翼管家开屏压制前向声明（v0.6.8：诊断完成，探针已移除，实现在文件后段）
 static void splash_adblock_tyCheckWindow(UIWindow *w);
@@ -2156,7 +2156,6 @@ static inline double splash_adblock_zhiboElapsed(void) {
 // （竞品写法：bl objc_release 后返回 nil）。
 static void (*tx_objc_release)(id) = NULL;
 
-static BOOL txHooksInstalled = NO;
 static int  txHitLogCount = 0;
 static void txHitLog(NSString *msg) {
     if (txHitLogCount < 40) { txHitLogCount++; splash_adblock_log(msg); }

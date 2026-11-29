@@ -1,8 +1,8 @@
 Package: com.hzy.splashadblock
 Name: 广告弹窗屏蔽
-Version: 0.7.4
+Version: 0.7.5
 Architecture: iphoneos-arm64
-Description: 通用屏蔽插件，一个插件支持多个 App：掌盟开屏广告、闪联评分弹窗、什么值得买开屏广告、直播吧开屏广告、微博开屏广告、百度地图开屏广告、铁路12306开屏广告、下厨房开屏广告、威锋开屏广告（优量汇 GDT，广告层沉底、不动 alpha 以保住 SDK 曝光判定）、京东开屏广告（官方判定 canShowLaunchADView 返回 NO）、小翼管家开屏广告（独立 window ESLaunchAdController 降 level+关交互，已定版）、知乎开屏广告（ZHADSDK 独立 window 压到主界面之下 + 关交互，不动 alpha，已定版）、小度开屏摇一摇广告（独立 window 沉底+关交互，不动 alpha，启动期 15s 拦摇一摇离站跳转，已定版）、百度网盘开屏摇一摇广告（独立 window 沉底+关交互，不动 alpha，启动期 15s 拦摇一摇离站跳转，已定版）。v0.7.1 起移除腾讯视频（改用竞品 dylib 单独注入），本插件不再注入 com.tencent.live4iphone。v0.7.2 诊断日志统一写到 /var/mobile/Documents/（与 AxsHideAlarmPill.log 同目录，沙盒严的 App 回退自身沙盒）。v0.7.3/0.7.4 新增央视频 com.cctv.yangshipin.app.iphone：开屏广告 view 沉底压制（只调层级不动 alpha，保住曝光计时链），日志 SplashAdBlock_ysp.log（沙盒严时落 App 自身 Documents，实际路径写在 /tmp/SplashAdBlock_LOADED_ysp）。适用于 RootHide 隐根环境（relaxin / iOS 17.3.1）。
+Description: 通用屏蔽插件，一个插件支持多个 App：掌盟开屏广告、闪联评分弹窗、什么值得买开屏广告、直播吧开屏广告、微博开屏广告、百度地图开屏广告、铁路12306开屏广告、下厨房开屏广告、威锋开屏广告（优量汇 GDT，广告层沉底、不动 alpha 以保住 SDK 曝光判定）、京东开屏广告（官方判定 canShowLaunchADView 返回 NO）、小翼管家开屏广告（独立 window ESLaunchAdController 降 level+关交互，已定版）、知乎开屏广告（ZHADSDK 独立 window 压到主界面之下 + 关交互，不动 alpha，已定版）、小度开屏摇一摇广告（独立 window 沉底+关交互，不动 alpha，启动期 15s 拦摇一摇离站跳转，已定版）、百度网盘开屏摇一摇广告（独立 window 沉底+关交互，不动 alpha，启动期 15s 拦摇一摇离站跳转，已定版）。v0.7.1 起移除腾讯视频（改用竞品 dylib 单独注入），本插件不再注入 com.tencent.live4iphone。v0.7.2 诊断日志统一写到 /var/mobile/Documents/（与 AxsHideAlarmPill.log 同目录，沙盒严的 App 回退自身沙盒）。v0.7.3/0.7.4/0.7.5 新增央视频 com.cctv.yangshipin.app.iphone：开屏是全屏 present，v0.7.5 改为 present 前强制 OverFullScreen + 广告 VC fade + 延迟 dismiss（复用威锋已验证方案），日志 SplashAdBlock_ysp.log（沙盒严时落 App 自身 Documents，实际路径写在 /tmp/SplashAdBlock_LOADED_ysp）。适用于 RootHide 隐根环境（relaxin / iOS 17.3.1）。
 Maintainer: hzy
 Author: hzy
 Section: Tweaks

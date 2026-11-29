@@ -5,17 +5,21 @@
 #import "SplashAdBlockPrivate.h"
 
 // ============================================================================
-// 通用屏蔽插件（v0.7.4）
+// 通用屏蔽插件（v0.7.5）
 //
-// v0.7.4：央视频精准压制（v0.7.3 真机日志已定位）——
-//  · 广告是主 window（level=0，root=YSPTabBarController）里的 YSPSplashAdViewController.view，
-//    内含 ZDKaiPAdvertView 全屏广告层；全程只有 1 个 window，**不是独立广告 window**，
-//    所以知乎/小度那种"降 window level"不适用；
-//  · 正解走威锋 v0.5.0 同构的"沉底"：广告 view 一进 window 就
-//    insertSubview:atIndex:0 塞到主界面容器（UITransitionView）之下 + 关交互，
-//    alpha / hidden / frame 一律不动，保住 SDK 曝光判定、计时与回调链；
-//  · 按铁律删除 v0.7.3 全部只读探针（类名 dump / 窗口快照 / VC / present / URL 记录），
-//    只留 [ysp][BLOCK] 命中日志验证一版，定版后关日志。
+// v0.7.5：央视频修正压制（v0.7.4 沉底无效后的正解）——
+//  · v0.7.4 失败根因：广告是**全屏 present**（v0.7.3 日志 add #1 sub=UITransitionView、
+//    count=1、root=YSPTabBarController，主界面 root view 被 present 移出层级）。把广告层
+//    insertSubview:atIndex:0 沉底时它已是 window 唯一/最底子视图，firstObject==v 直接
+//    return，既不生效也不写日志；叠加 %ctor 里 log 在 prune 之前，日志被截断成 0 字节。
+//  · 正解复用威锋 v0.5.0 已验证方案：present 之前强制 modalPresentationStyle=
+//    UIModalPresentationOverFullScreen（保住 presenter 主界面留在层级里，fade 后不露黑底），
+//    广告 VC 命中后全树 fade + 延迟 dismiss（weak 去重 + 上限 5 + 0.25/0.7/1.6s 补刀）；
+//  · 修 %ctor 顺序：先 prune 后写启动日志，诊断期日志必落盘；加 [ysp][TREE] 一次性层级诊断
+//    （封顶 8 次），下次若仍失败可精准定位。定版后关日志。
+//
+// v0.7.4：央视频精准压制首版（已被 v0.7.5 取代）——
+//  · 当时误判为主 window 内广告层，采用沉底 + 关交互；真机无效（见上）。
 //
 // v0.7.3：新增央视频 com.cctv.yangshipin.app.iphone（第 15 个 App）—— 本版**只取证不屏蔽**：
 //         只读探针 [ysp] 记录窗口层级/视图树/VC/present/openURL 与广告相关类名和方法签名，
@@ -392,7 +396,7 @@ static BOOL splash_adblock_isYangshipin(void) {
 }
 
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.7.4"
+#define SPLASH_ADBLOCK_VERSION @"0.7.5"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -1594,19 +1598,20 @@ static void splash_adblock_zhStartProtection(void);
 static void splash_adblock_xdCheckWindow(UIWindow *w);
 static void splash_adblock_xdStartProtection(void);
 static BOOL splash_adblock_xdShouldBlockURL(NSURL *url);
-// 央视频开屏压制前向声明（v0.7.4：事件驱动沉底 + 有限 tick，不动 alpha）
-static BOOL splash_adblock_yspTreeHasAdView(UIView *v, NSInteger depth);
-static void splash_adblock_yspSendToBack(UIView *v);
-static void splash_adblock_yspCheckWindow(UIWindow *w);
+// 央视频开屏压制前向声明（v0.7.5：present 前 OverFullScreen + fade + dismiss）
+static void splash_adblock_yspPreparePresentation(UIViewController *vc);
+static void splash_adblock_yspHandleSplashVC(UIViewController *vc, NSString *where);
+static void splash_adblock_yspDumpWindowTree(NSString *tag);
 static void splash_adblock_yspStartProtection(void);
 
 %hook UIWindow
 - (void)didAddSubview:(UIView *)subview {
     %orig;
     if (!subview) return;
-    // 央视频：广告 view 一进 window 就沉底（只调层级，不动 alpha/hidden），不 return
-    if (splash_adblock_isYangshipin() && splash_adblock_yspTreeHasAdView(subview, 0)) {
-        splash_adblock_yspSendToBack(subview);
+    // 央视频 v0.7.5：广告是全屏 present，不走 window 沉底；压制改由 present/viewDidAppear
+    // 命中 YSPSplashAdViewController 时 fade + dismiss（见下方）。这里只留同步层级诊断。
+    if (splash_adblock_isYangshipin()) {
+        splash_adblock_yspDumpWindowTree(@"didAdd");
     }
     // 小翼管家：广告 window（root=ESLaunchAdController）刚加子视图时同步压制。
     if (splash_adblock_isTYGQ()) {
@@ -2016,6 +2021,9 @@ static inline double splash_adblock_zhiboElapsed(void) {
         && splash_adblock_wpLooksLikeAdHost(NSStringFromClass([vc class]))) {
         splash_adblock_wpPrepareSplashPresentation(vc);
     }
+    // ---- 央视频 v0.7.5：全屏 present 广告前强制 OverFullScreen，保住主界面在层级里 ----
+    // 必须在 %orig 之前；否则 present 完成后黑底已铺，fade 会露黑屏。
+    if (splash_adblock_isYangshipin()) splash_adblock_yspPreparePresentation(vc);
 
     // ---- 威锋：启动期拦掉摇一摇打开的 App Store 商品页（白色全屏窗口） ----
     if (vc && splash_adblock_wpShieldActive()
@@ -2090,6 +2098,11 @@ static inline double splash_adblock_zhiboElapsed(void) {
         }
     }
 
+    // ---- 央视频 v0.7.5：present 命中广告 VC -> fade + dismiss ----
+    if (splash_adblock_isYangshipin() && vc) {
+        splash_adblock_yspHandleSplashVC(vc, @"present");
+    }
+
     // ---- 小翼管家：present 后扫一遍 window（广告 VC 以独立 window 呈现，兜底压制）----
     if (splash_adblock_isTYGQ()) {
         for (UIWindow *w in [[UIApplication sharedApplication] windows]) splash_adblock_tyCheckWindow(w);
@@ -2142,6 +2155,11 @@ static inline double splash_adblock_zhiboElapsed(void) {
     if (splash_adblock_wpActive() && splash_adblock_wpProbeActive()
         && splash_adblock_wpLooksLikeSplash(cls)) {
         splash_adblock_wpHandleSplashVC(self, @"viewDidAppear");
+    }
+
+    // ---- 央视频 v0.7.5：全屏 present 之外的挂载形态兜底命中 ----
+    if (splash_adblock_isYangshipin()) {
+        splash_adblock_yspHandleSplashVC(self, @"viewDidAppear-global");
     }
 }
 %end
@@ -2389,56 +2407,113 @@ static void splash_adblock_zhStartProtection(void) {
 // v0.5.7：以上诊断探针（窗口快照 / 类名方法签名 dump / 三个事件钩子接入）已按铁律整体移除，
 // 知乎改为上面的事件驱动 + 有限 tick 压制，不再每次启动跑诊断、写无用文件。
 
-#pragma mark - 央视频：开屏广告压制（v0.7.4，主 window 内广告层沉底）
+#pragma mark - 央视频：开屏广告压制（v0.7.5，全屏 present → OverFullScreen + fade + dismiss）
 
-// v0.7.3 真机日志实证：广告 = YSPSplashAdViewController.view（全屏 UIView，内含
-// ZDKaiPAdvertView 393x852 广告层），直接挂在主 window 上；全程 count=1、level=0、
-// root=YSPTabBarController，不是独立广告 window → 不能用降 level 方案。
-// 正解：把广告 view 沉到 window 最底层，被不透明的主界面容器（UITransitionView）挡住；
-// 只调层级 + 关交互，alpha / hidden / frame 一律不动，保住曝光/计时/回调链（威锋 v0.4.9 教训）。
-static BOOL splash_adblock_yspTreeHasAdView(UIView *v, NSInteger depth) {
-    if (!v || depth > 4) return NO;
-    NSString *name = NSStringFromClass([v class]) ?: @"";
-    if ([name isEqualToString:@"ZDKaiPAdvertView"]) return YES;
-    for (UIView *sub in v.subviews) {
-        if (splash_adblock_yspTreeHasAdView(sub, depth + 1)) return YES;
-    }
-    return NO;
-}
+// v0.7.3 日志实证：广告 = YSPSplashAdViewController.view（全屏 UIView，内含 ZDKaiPAdvertView
+// 393x852），以**全屏 present** 呈现：add #1 sub=UITransitionView、count=1、root=YSPTabBarController。
+// v0.7.4 失败根因：把广告层当"主 window 内子视图"沉底，但全屏 present 时 window 里只有
+// UITransitionView 一个子视图、主界面 root view 被移出层级 → insertSubview:atIndex:0 后
+// firstObject==v 直接 return，既不生效也不写日志（叠加 %ctor 顺序 bug，日志全空）。
+// v0.7.5 正解（复用威锋 v0.5.0 已验证方案）：
+//   ① present 之前强制 modalPresentationStyle=OverFullScreen —— presenter（主界面）view 留在层级里，
+//      广告 fade 后露出的是主界面而非黑底，也不会因"一帧未画就透明"触发曝光判定失败；
+//   ② 广告 VC viewDidAppear / present 命中后全树 fade + 延迟 dismiss（weak 去重 + 次数上限 5）；
+//   ③ 一次性 window 树诊断日志（封顶 8 次），确认层级结构，下次若仍失败可精准定位。
 
-static void splash_adblock_yspSendToBack(UIView *v) {
-    if (!v) return;
-    UIWindow *win = (UIWindow *)v.superview;
-    if (![win isKindOfClass:[UIWindow class]]) return;   // 只处理直接挂在 window 上的广告 view
-    v.userInteractionEnabled = NO;
-    if (win.subviews.firstObject == v) return;           // 已在最底层
-    static NSInteger blocked = 0;
-    if (blocked < 20) blocked++;
-    splash_adblock_log([NSString stringWithFormat:
-        @"[ysp][BLOCK #%ld] ad view=%@ frame=%@ -> insertSubview:atIndex:0, interaction off",
-        (long)blocked, NSStringFromClass([v class]) ?: @"(nil)", NSStringFromCGRect(v.frame)]);
-    [win insertSubview:v atIndex:0];                     // 沉到主界面容器之下，不改 alpha/hidden/frame
-}
-
-// window 级同步发现：广告 view 一加进 window 就沉底，早于首帧，避免“一闪而过”。
-static void splash_adblock_yspCheckWindow(UIWindow *w) {
-    if (!w || !splash_adblock_enabled() || !splash_adblock_isYangshipin()) return;
-    NSArray *subs = [w.subviews copy];
-    for (UIView *sub in subs) {
-        if (splash_adblock_yspTreeHasAdView(sub, 0)) splash_adblock_yspSendToBack(sub);
+// present 之前把广告 VC 断言成 OverFullScreen（必须在 %orig 之前，晚了黑底已铺）
+static void splash_adblock_yspPreparePresentation(UIViewController *vc) {
+    if (!vc || !splash_adblock_enabled() || !splash_adblock_isYangshipin()) return;
+    NSString *name = NSStringFromClass([vc class]) ?: @"";
+    if (![name isEqualToString:@"YSPSplashAdViewController"]) return;
+    if (vc.modalPresentationStyle != UIModalPresentationOverFullScreen) {
+        splash_adblock_log([NSString stringWithFormat:
+            @"[ysp][PREP] force OverFullScreen for %@ (was %ld)",
+            name, (long)vc.modalPresentationStyle]);
+        vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
     }
 }
 
-// 7 次一次性 tick 兜底：SDK 事后可能把广告 view 抬回顶层，补沉；无 NSTimer/观察者/轮询。
+// 一次性 window 树诊断（封顶 8 次）：记录 window 子视图类名 + root，确认 present 层级。
+static NSInteger splash_adblock_yspDiagCount = 0;
+static void splash_adblock_yspDumpWindowTree(NSString *tag) {
+    if (splash_adblock_yspDiagCount >= 8) return;
+    splash_adblock_yspDiagCount++;
+    UIWindow *key = [[UIApplication sharedApplication] keyWindow];
+    if (!key) return;
+    NSMutableString *out = [NSMutableString stringWithFormat:
+        @"[ysp][TREE %@ #%ld] subs=%lu root=%@",
+        tag ?: @"?", (long)splash_adblock_yspDiagCount,
+        (unsigned long)key.subviews.count,
+        NSStringFromClass([key.rootViewController class]) ?: @"(nil)"];
+    NSInteger idx = 0;
+    for (UIView *sub in key.subviews) {
+        [out appendFormat:@"\n  [%ld] %@ frame=%@ a=%.2f h=%d",
+            (long)idx++, NSStringFromClass([sub class]) ?: @"?",
+            NSStringFromCGRect(sub.frame), sub.alpha, sub.hidden];
+    }
+    splash_adblock_log(out);
+}
+
+// dismiss 最外层 presented VC（weak 去重 + 上限 + 0.2/0.7/1.6s 补刀），收尾展示链。
+static void splash_adblock_yspDismiss(UIViewController *vc, NSInteger attempt) {
+    if (!vc || !vc.view.window) return;
+    UIViewController *cursor = vc;
+    UIViewController *outermostPresented = nil;
+    NSInteger guard = 0;
+    while (cursor.presentingViewController && cursor.presentingViewController != cursor && guard++ < 10) {
+        outermostPresented = cursor;
+        cursor = cursor.presentingViewController;
+    }
+    UIViewController *target = outermostPresented ?: vc;
+    @try {
+        if (target.view.window) {
+            splash_adblock_log([NSString stringWithFormat:@"[ysp][DISMISS#%ld] %@",
+                                (long)attempt, NSStringFromClass([target class])]);
+            [target dismissViewControllerAnimated:NO completion:nil];
+        }
+    } @catch (NSException *e) {
+        splash_adblock_log([NSString stringWithFormat:@"[ysp][DISMISS] EXCEPTION %@", [e reason] ?: @"?"]);
+    }
+    if (attempt < 3) {
+        NSTimeInterval next = (attempt == 1) ? 0.7 : 1.6;
+        __weak UIViewController *weakVC = vc;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(next * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            splash_adblock_yspDismiss(weakVC, attempt + 1);
+        });
+    }
+}
+
+// 命中开屏 VC 的统一入口（present 与 viewDidAppear 两处都调，同一个 VC 只处理一次）。
+static __weak UIViewController *splash_adblock_yspHandledVC = nil;
+static NSInteger splash_adblock_yspHandledCount = 0;
+static void splash_adblock_yspHandleSplashVC(UIViewController *vc, NSString *where) {
+    if (!vc || !splash_adblock_enabled() || !splash_adblock_isYangshipin()) return;
+    NSString *name = NSStringFromClass([vc class]) ?: @"";
+    if (![name isEqualToString:@"YSPSplashAdViewController"]) return;
+    if (vc == splash_adblock_yspHandledVC) return;
+    if (splash_adblock_yspHandledCount >= 5) return;
+    splash_adblock_yspHandledVC = vc;
+    splash_adblock_yspHandledCount++;
+    splash_adblock_log([NSString stringWithFormat:@"[ysp][MATCH] splash VC=%@ via %@ -> fade + dismiss",
+                        name, where]);
+    splash_adblock_yspDumpWindowTree(@"match");
+    splash_adblock_fadeTree(vc.view);
+    __weak UIViewController *weakVC = vc;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        splash_adblock_yspDismiss(weakVC, 1);
+    });
+}
+
+// 一次性 window 树兜底诊断：0.1/0.6/2.0s 三次，覆盖广告出现前后（只记录不改 UI）。
 static void splash_adblock_yspStartProtection(void) {
     if (!splash_adblock_enabled() || !splash_adblock_isYangshipin()) return;
-    NSArray *ticks = @[@0.1, @0.3, @0.6, @1.0, @1.5, @3.0, @8.0];
+    NSArray *ticks = @[@0.1, @0.6, @2.0];
     for (NSNumber *t in ticks) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t.doubleValue * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            for (UIWindow *w in [[UIApplication sharedApplication] windows]) {
-                splash_adblock_yspCheckWindow(w);
-            }
+            splash_adblock_yspDumpWindowTree([NSString stringWithFormat:@"t%@", t]);
         });
     }
 }
@@ -2447,7 +2522,7 @@ static void splash_adblock_yspStartProtection(void) {
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     if (splash_adblock_enabled() && splash_adblock_isYangshipin()) {
-        splash_adblock_yspSendToBack(self.view);
+        splash_adblock_yspHandleSplashVC(self, @"viewDidAppear");
     }
 }
 %end
@@ -2457,13 +2532,15 @@ static void splash_adblock_yspStartProtection(void) {
         (void)splash_adblock_enabled();
         NSString *bundle = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
 
+        // v0.7.5：先清理历史日志（prune 会把当前文件截断为 0），再写启动日志。
+        // 顺序不能反 —— v0.7.4 把 log 放在 prune 之前，压制又不写日志时文件永远 0 字节，
+        // 用户拿到空日志无法定位。诊断期务必保证启动日志能落盘。
+        splash_adblock_pruneOldLogs();
+
         // 固定名加载标记（覆盖写，不累积）+ 启动时一行日志（带标志位）
         splash_adblock_writeLoadedMarker();
         splash_adblock_log([NSString stringWithFormat:@"=== SplashAdBlock active v%@ bundle=%@ stamp=%@ ===",
                             SPLASH_ADBLOCK_VERSION, bundle, splash_adblock_runStamp()]);
-
-        // 清理本 App 历史日志，只保留最近 2 份（当前这份是最新的，不会被删）
-        splash_adblock_pruneOldLogs();
 
         // 直播吧：启动弹窗探针；下厨房：安装启动占位 VC 的 runtime hook（主界面就绪即揭掉
         // 占位窗口）；威锋：武装启动期 openURL shield + 揭启动占位兜底；
@@ -2476,6 +2553,6 @@ static void splash_adblock_yspStartProtection(void) {
         splash_adblock_zhStartProtection(); // 知乎：压制 ZHADSDK 开屏 window（7 次兜底自停）
         splash_adblock_xdStartProtection(); // 小度：压制开屏 window + 启动期 15s 摇一摇 shield
         splash_adblock_ndStartProtection(); // 百度网盘：压制开屏 window + 启动期 15s 摇一摇 shield
-        splash_adblock_yspStartProtection(); // 央视频：广告 view 沉底 + 7 次兜底自停
+        splash_adblock_yspStartProtection(); // 央视频：一次性层级诊断（0.1/0.6/2.0s，封顶自停）
     }
 }

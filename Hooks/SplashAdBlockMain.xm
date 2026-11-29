@@ -4,7 +4,7 @@
 #import "SplashAdBlockPrivate.h"
 
 // ============================================================================
-// 通用屏蔽插件（v0.6.8）
+// 通用屏蔽插件（v0.6.9）
 //
 // 已精准适配（v0.5.1 之前的屏蔽逻辑一行未改）：
 //  · 掌盟 com.tencent.ied.app.lolbible —— 广点通 GDT 开屏（透明化）
@@ -37,10 +37,12 @@
 //                                        root=BDNCSplashAdvertiseViewController）沉底 + 关交互，
 //                                        不动 alpha 保曝光；启动期 15s 拦摇一摇离站 openURL
 //                                        跳淘宝（v0.6.1 定版）
-//  · 腾讯视频 com.tencent.live4iphone      —— v0.6.8：开屏拦截保留（已真机确认消失）；
-//                                        片头广告放弃（v0.6.6 判定改判闪退已回退，
-//                                        dump 探针本版移除、日志关闭），改由用户自行注入
-//                                        竞品「广告终结者」dylib 试验。
+//  · 腾讯视频 com.tencent.live4iphone      —— v0.6.9：改由随本 deb 附带的竞品 dylib
+//                                        （layout/.../TencentVideoAdBlock.dylib，即「广告终结者」
+//                                        腾讯视频.dylib 原版）全权处理开屏+片头广告（用户已真机
+//                                        验证有效）；主插件 plist 已移除该 bundle，避免双重 hook。
+//                                        历史：v0.6.2~v0.6.7 自研开屏拦截有效但片头多次失败，
+//                                        v0.6.6 判定改判曾致闪退已回退；不再由本插件接管。
 //  · 小翼管家 com.chinatelecom.tygq         —— v0.6.8 定版：独立 window ESLaunchAdController
 //                                        （level=1001）降 level=-1 + 关交互，不动 alpha，
 //                                        v0.6.4 诊断日志实证；压制验证期保留日志一版。
@@ -389,7 +391,7 @@ static BOOL splash_adblock_isTencentVideo(void) {
 }
 
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.6.8"
+#define SPLASH_ADBLOCK_VERSION @"0.6.9"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -401,8 +403,8 @@ static BOOL splash_adblock_isTencentVideo(void) {
 //          小度 v0.5.8 诊断→v0.5.9 压制验证→v0.6.0 定版（压制逻辑保留，日志关掉）；
 //          百度网盘 v0.6.0 诊断→v0.6.1 压制验证→v0.6.2 定版（压制逻辑保留，日志关掉）；
 //          腾讯视频 v0.6.2 开屏验证通过→v0.6.3/0.6.4 片头 hook 未命中→v0.6.5 精准 dump
-//          →v0.6.6 官方判定 hook 致闪退→v0.6.7 回退→v0.6.8 关日志删探针，
-//          片头改由用户自行注入竞品 dylib（沙盒独立、各写各的日志）。
+//          →v0.6.6 官方判定 hook 致闪退→v0.6.7 回退→v0.6.8 关日志删探针→
+//          v0.6.9 竞品 dylib 随包附带、主插件退出腾讯视频注入。
 static BOOL splash_adblock_logEnabled(void) {
     NSString *bundle = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
     // v0.6.8：腾讯视频定位完成（片头放弃、改由用户注入竞品 dylib），关日志；

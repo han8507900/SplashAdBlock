@@ -1,13 +1,11 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <substrate.h>
-#import <dlfcn.h>
 #import "SplashAdBlockConfig.h"
 #import "SplashAdBlockPrivate.h"
 
 // ============================================================================
-// 通用屏蔽插件（v0.7.0）
-// 腾讯视频：竞品 39 条 hook 源码级移植首版，等待真机验证。
+// 通用屏蔽插件（v0.7.1）
 //
 // 已精准适配（v0.5.1 之前的屏蔽逻辑一行未改）：
 //  · 掌盟 com.tencent.ied.app.lolbible —— 广点通 GDT 开屏（透明化）
@@ -40,32 +38,12 @@
 //                                        root=BDNCSplashAdvertiseViewController）沉底 + 关交互，
 //                                        不动 alpha 保曝光；启动期 15s 拦摇一摇离站 openURL
 //                                        跳淘宝（v0.6.1 定版）
-//  · 腾讯视频 com.tencent.live4iphone      —— v0.7.0：把竞品「广告终结者」腾讯视频.dylib 的
-//                                        39 条 hook 用 C 函数 + MSHookMessageEx 复刻进主插件
-//                                        （用户要求不用独立 dylib）。片头广告正解 = QLJCE* 系列
-//                                        JCE 数据模型 init → objc_release(self) 返回 nil（断源），
-//                                        + QAD* 视图层吞调用。历史：v0.6.2~v0.6.7 只在 QAD* 找
-//                                        判定开关，从未命中 / v0.6.6 改判闪退；v0.6.9 曾随包附带
-//                                        竞品 dylib，本版改为源码级移植。
 //  · 小翼管家 com.chinatelecom.tygq         —— v0.6.8 定版：独立 window ESLaunchAdController
 //                                        （level=1001）降 level=-1 + 关交互，不动 alpha，
-//                                        v0.6.4 诊断日志实证；压制验证期保留日志一版。
+//                                        v0.7.1 真机确认无广告，压制逻辑保留、日志关掉。
 //
-// v0.6.4 腾讯视频（v0.6.3 真机日志：仍只有 QADSplashWindow 命中，pauseVideoNeedAds:
-//                   和两个 PROBE 视图类均未出现 —— 竞品 dylib 的 hook 表已过时）：
-//  · 只取证不改 UI：启动 3s/25s 各一次 objc_copyClassList dump（配对 free），首次广告事件
-//    再补 1 次；事件钩子记录 present VC / viewDidAppear 广告 VC / UIWindow 广告子视图类名。
-//  · 严格封顶：dump 300 行、VC/present 各 40 条、加子视图 80 条，180s 自动失效；
-//    无 NSTimer/观察者/常驻轮询。定位完成后下一版整体移除本探针与全部日志。
-//
-// v0.6.3 腾讯视频（v0.6.2 真机日志：只命中 QADSplashWindow setSplashViewController:，
-//                   QADPauseModel/QADInsideAdxPauseItemView 两条 setter 从未被调用）：
-//  · 片头广告真正入口改为竞品同表的 QNBQQPlayerPlugin -pauseVideoNeedAds:；反汇编其 replacement
-//    为 `mov w2,#0; ldr x3,&orig; br x3` —— 把入参强制 NO 后照常调原方法，不改返回值、不吞调用，
-//    属于"告诉播放器这段不需要广告"的官方判定型，不碰播放器 show/load/回调，最安全。
-//  · 另加两个视图类的一次性命中日志（QADInsideVideoPauseItemView / QMTADSplitBelowPlayerView
-//    的 layoutSubviews，仍调 %orig 不改行为），用于下一版定位是否还有残留广告视图。
-//  · 先带诊断日志验证命中；真机确认片头无广告、播放正常后定版关日志。
+// v0.7.1：腾讯视频整段移除 —— v0.7.0 竞品 39 条 hook 源码级 C 复刻真机确认无效，
+//         用户改用竞品 dylib 单独注入；本插件不再注入 com.tencent.live4iphone。
 //
 //
 // v0.6.1 百度网盘开屏（v0.6.0 真机日志已定位）：
@@ -389,13 +367,8 @@ static BOOL splash_adblock_isNetdisk(void) {
     return [b isEqualToString:@"com.baidu.netdisk"];
 }
 
-static BOOL splash_adblock_isTencentVideo(void) {
-    NSString *b = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
-    return [b isEqualToString:@"com.tencent.live4iphone"];
-}
-
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.7.0"
+#define SPLASH_ADBLOCK_VERSION @"0.7.1"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -408,13 +381,11 @@ static BOOL splash_adblock_isTencentVideo(void) {
 //          百度网盘 v0.6.0 诊断→v0.6.1 压制验证→v0.6.2 定版（压制逻辑保留，日志关掉）；
 //          腾讯视频 v0.6.2 开屏验证通过→v0.6.3/0.6.4 片头 hook 未命中→v0.6.5 精准 dump
 //          →v0.6.6 官方判定 hook 致闪退→v0.6.7 回退→v0.6.8 关日志删探针→
-//          v0.6.9 竞品 dylib 随包附带、主插件退出腾讯视频注入。
+//          v0.6.9 竞品 dylib 随包附带、主插件退出腾讯视频注入；
+//          v0.7.1 腾讯视频整段移除；小翼管家真机确认无广告，日志全部关掉。
 static BOOL splash_adblock_logEnabled(void) {
-    NSString *bundle = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
-    // v0.7.0：腾讯视频 hook 移植首版验证，保留日志一版（[tx][C]），确认后定版移出；
-    // 小翼管家首版压制验证保留日志一版，真机确认广告消失后下一版移出。
-    return [bundle isEqualToString:@"com.chinatelecom.tygq"]
-        || [bundle isEqualToString:@"com.tencent.live4iphone"];
+    // v0.7.1：所有 App 均已定版，日志全关（无诊断 App）。
+    return NO;
 }
 
 // 本次会话的唯一标志（版本号 + 启动时间戳），进程内只生成一次。
@@ -442,7 +413,6 @@ static NSString *splash_adblock_logTag(void) {
     if ([bundle isEqualToString:@"com.xiachufang.recipe"]) tag = @"xiachufang";
     if ([bundle isEqualToString:@"com.feng.New.WPForumClient"]) tag = @"weiphone";
     if ([bundle isEqualToString:@"com.zhihu.ios"]) tag = @"zhihu";   // 末段 ios 太通用
-    if ([bundle isEqualToString:@"com.tencent.live4iphone"]) tag = @"qqlive";
     return tag;
 }
 
@@ -1565,9 +1535,6 @@ static void splash_adblock_wpInstallSplashHook(void) {
 // 窗口级同步处理：比任何 tick 都早（UIKit 加完子视图、绘制首帧之前）。
 // v0.5.0：这里**只调层级（沉底），绝不改 alpha** —— 提前 alpha=0 会被优量汇判成
 // "展示失败"，开屏计时器不启动，App 卡在黑屏（v0.4.9 教训）。
-// 腾讯视频竞品 hook 补装前向声明（v0.7.0：实现在文件后段，didAddSubview 事件驱动补装）
-static BOOL txHooksInstalled = NO;
-static void tx_installCompetitorHooks(void);
 // 小翼管家开屏压制前向声明（v0.6.8：诊断完成，探针已移除，实现在文件后段）
 static void splash_adblock_tyCheckWindow(UIWindow *w);
 static void splash_adblock_tyStartProtection(void);
@@ -1586,8 +1553,6 @@ static BOOL splash_adblock_xdShouldBlockURL(NSURL *url);
 %hook UIWindow
 - (void)didAddSubview:(UIView *)subview {
     %orig;
-    // 腾讯视频：ctor 时若广告类尚未注册，这里事件驱动补装一次（布尔门控，无轮询/定时器）
-    if (!txHooksInstalled && splash_adblock_isTencentVideo()) tx_installCompetitorHooks();
     if (!subview) return;
     // 小翼管家：广告 window（root=ESLaunchAdController）刚加子视图时同步压制。
     if (splash_adblock_isTYGQ()) {
@@ -2136,128 +2101,6 @@ static inline double splash_adblock_zhiboElapsed(void) {
 }
 %end
 
-#pragma mark - 腾讯视频：竞品「广告终结者」dylib 代码移植（v0.7.0）
-
-// 竞品「广告终结者」腾讯视频.dylib 反汇编（tx_hooks.txt / tx_disasm.txt）得 42 条 MSHookMessageEx。
-// 本版把其中 39 条（去广告/去运营位相关）用纯 C 函数 + MSHookMessageEx 复刻进主插件，
-// 用户不必再单独注入竞品 dylib。跳过 3 条与去广告无关、依赖未知常量的：
-//   FLPatch apiVersion / QNBPB...lengthInScroll... / QNBUAPersonProfileViewModel setUserName:
-// 竞品 replacement 逐条反汇编确认的行为：
-//   ret                                    -> 吞调用（tx_swallow）
-//   mov w0,#0; ret                         -> 返回 NO（tx_no）
-//   bl objc_release; mov x0,#0; ret        -> 释放 self 返回 nil（tx_init_nil，数据模型断源）
-//   mov x0,#0; ret                         -> 返回 nil（tx_retnil）
-//   mov wN/xN,#0; br orig                  -> 参数置 0 后调原（改参调原 4 条）
-// 不用 Logos %hook：dump 日志无这些私有类带参方法签名，猜错签名调 %orig 会重演 v0.6.6 闪退。
-// C 函数不依赖 OC 签名（参数用 id 通配，指针宽度一致），与竞品汇编级等价。
-// 只在腾讯视频进程 + objc_getClass 判空时安装，其余 14 个 App 完全不受影响。
-
-// ARC 下禁止直接调用 objc_release（编译器标记 unavailable），用 dlsym 取地址绕过静态检查
-// （竞品写法：bl objc_release 后返回 nil）。
-static void (*tx_objc_release)(id) = NULL;
-
-static int  txHitLogCount = 0;
-static void txHitLog(NSString *msg) {
-    if (txHitLogCount < 40) { txHitLogCount++; splash_adblock_log(msg); }
-}
-
-// A. 吞调用（ret）
-static void tx_swallow(id self, SEL sel) {
-    txHitLog([NSString stringWithFormat:@"[tx][C] swallow %s", object_getClassName(self) ?: "?"]);
-}
-// B. 返回 NO（mov w0,#0; ret）
-static BOOL tx_no(id self, SEL sel) {
-    txHitLog([NSString stringWithFormat:@"[tx][C] NO %s", object_getClassName(self) ?: "?"]);
-    return NO;
-}
-// C. init：释放 self + 返回 nil（片头广告数据模型断源，竞品去片头广告关键）
-static id tx_init_nil(__unsafe_unretained id self, SEL sel) {
-    txHitLog([NSString stringWithFormat:@"[tx][C] init->nil %s", object_getClassName(self) ?: "?"]);
-    if (!tx_objc_release) tx_objc_release = (void (*)(id))dlsym(RTLD_DEFAULT, "objc_release");
-    if (tx_objc_release) tx_objc_release(self);
-    return nil;
-}
-// D. 返回 nil，不释放（mov x0,#0; ret）
-static id tx_retnil(id self, SEL sel) {
-    txHitLog([NSString stringWithFormat:@"[tx][C] retnil %s", object_getClassName(self) ?: "?"]);
-    return nil;
-}
-
-// E. 改参调原 4 条：参数用 id 通配（指针宽度一致），第 1 参置 nil / BOOL 参置 NO
-static id (*txOrig_etFeed)(id, SEL, id, id);
-static id tx_etFeed(id self, SEL sel, id a, id b) { return txOrig_etFeed(self, sel, nil, b); }
-static void (*txOrig_requestAd)(id, SEL, id, id);
-static void tx_requestAd(id self, SEL sel, id a, id b) { txOrig_requestAd(self, sel, nil, nil); }
-static void (*txOrig_insertFocus)(id, SEL, id);
-static void tx_insertFocus(id self, SEL sel, id a) { txOrig_insertFocus(self, sel, nil); }
-static BOOL (*txOrig_pauseAds)(id, SEL, BOOL);
-static BOOL tx_pauseAds(id self, SEL sel, BOOL need) { return txOrig_pauseAds(self, sel, NO); }
-
-#define TX_HOOK(CLS, SELNAME, FN) do { \
-    Class _c = objc_getClass(CLS); \
-    if (_c) MSHookMessageEx(_c, sel_registerName(SELNAME), (IMP)FN, NULL); \
-} while (0)
-
-static void tx_installCompetitorHooks(void) {
-    if (txHooksInstalled || !splash_adblock_enabled() || !splash_adblock_isTencentVideo()) return;
-    txHooksInstalled = YES;
-
-    // ---- A. 吞调用 19 条 ----
-    TX_HOOK("QADInsideAdxPauseItemView", "setAdxPauseItem:", tx_swallow);
-    TX_HOOK("QADInsideVideoPauseItemView", "layoutSubviews", tx_swallow);
-    TX_HOOK("QADPauseModel", "setPauseAdItem:", tx_swallow);
-    TX_HOOK("QADPauseVideoTipsInteractView", "updateTipsViewUIState:fileSize:", tx_swallow);
-    TX_HOOK("QADPersonalCenterBannerAdController", "setBannerAdViewModel:", tx_swallow);
-    TX_HOOK("QADSplashWindow", "setSplashViewController:", tx_swallow);
-    TX_HOOK("QLJCEAppUpdateRequest", "setJce_iIsJailBreakDevice:", tx_swallow);
-    TX_HOOK("QLVNOperationViewModel", "updateInterestVNData", tx_swallow);
-    TX_HOOK("QLVNOperationViewModel", "updateThirdVNData", tx_swallow);
-    TX_HOOK("QLVNOperationViewModel", "updateOtherVNData", tx_swallow);
-    TX_HOOK("QLVNOperationViewModel", "updateOtherVNDataByKey", tx_swallow);
-    TX_HOOK("QLVNOperationViewModel", "updateCreationVNData", tx_swallow);
-    TX_HOOK("QLVNOperationViewModel", "updateVCoinData", tx_swallow);
-    TX_HOOK("QMTADSplitBelowPlayerView", "layoutSubviews", tx_swallow);
-    TX_HOOK("QNBRedDotLabelView", "layoutSubviews", tx_swallow);
-    TX_HOOK("QNBUAChannelVipBottomBubbleView", "layoutSubviews", tx_swallow);
-    TX_HOOK("QNBUAFloatActivityTransitionWidgetView", "setTransitionWidgetItem:", tx_swallow);
-    TX_HOOK("QNBUAFloatBottomBubblePagView", "setAdFlagLabel:", tx_swallow);
-    TX_HOOK("QNBUAPRPageCarouselCell", "setSectionViewModel:", tx_swallow);
-
-    // ---- B. 返回 NO 2 条 ----
-    TX_HOOK("QADSplashSDK", "isQADSplashEnabled", tx_no);
-    TX_HOOK("QLVMChannelViewController", "hasHeaderDragRefresh", tx_no);
-
-    // ---- C. init 释放 self + 返回 nil 13 条（片头广告数据模型断源）----
-    TX_HOOK("QADFeedAdStyleDownload16T9ViewModel", "initWithFeedAdData:", tx_init_nil);
-    TX_HOOK("QLJCEAdDynamicCornerInfo", "init", tx_init_nil);
-    TX_HOOK("QLJCEAdInsideVideoItem", "init", tx_init_nil);
-    TX_HOOK("QLJCEONAAdPoster", "init", tx_init_nil);
-    TX_HOOK("QLJCEONAAppList", "init", tx_init_nil);
-    TX_HOOK("QLJCEONALeftImageRightTextAdPoster", "init", tx_init_nil);
-    TX_HOOK("QLJCEONARecommendList", "init", tx_init_nil);
-    TX_HOOK("QLJCEONAVideoAdPoster", "init", tx_init_nil);
-    TX_HOOK("QLJCETeenGuardianPromptInfo", "init", tx_init_nil);
-    TX_HOOK("QLVNUserCenterRecommendFeedViewModel", "init", tx_init_nil);
-    TX_HOOK("QNBPBUserCenterTopicCarouselViewModel", "initWithBlockData:sectionModel:optional:", tx_init_nil);
-    TX_HOOK("QNBUAFeedPersonalCenterBannerAdBlockViewModel", "init", tx_init_nil);
-    TX_HOOK("QNBUAPRCommonLandScapeViewModel", "initWithBlockData:sectionModel:optional:", tx_init_nil);
-
-    // ---- D. 返回 nil 1 条 ----
-    TX_HOOK("QNBUAFeedAdBlockFactory", "blockViewModelWithAdBlock:sectionModel:optional:", tx_retnil);
-
-    // ---- E. 改参调原 4 条 ----
-    do { Class c = objc_getClass("QADFeedBaseViewModel");
-         if (c) MSHookMessageEx(c, sel_registerName("etAdFeedInfo:arg1:"), (IMP)tx_etFeed, (IMP*)&txOrig_etFeed); } while (0);
-    do { Class c = objc_getClass("QADPersonalCenterBannerAdController");
-         if (c) MSHookMessageEx(c, sel_registerName("requestAdData:complete:"), (IMP)tx_requestAd, (IMP*)&txOrig_requestAd); } while (0);
-    do { Class c = objc_getClass("QLONAGalleryAdPosterView");
-         if (c) MSHookMessageEx(c, sel_registerName("insertFocusAdOrderInfoForPosterList:"), (IMP)tx_insertFocus, (IMP*)&txOrig_insertFocus); } while (0);
-    do { Class c = objc_getClass("QNBQQPlayerPlugin");
-         if (c) MSHookMessageEx(c, sel_registerName("pauseVideoNeedAds:"), (IMP)tx_pauseAds, (IMP*)&txOrig_pauseAds); } while (0);
-
-    splash_adblock_log(@"[tx][C] competitor hooks installed (39)");
-}
-
 #pragma mark - 小翼管家：开屏广告压制（v0.6.8 定版）
 
 // v0.6.4 真机诊断实证（SplashAdBlock_tygq.log，157 行）：
@@ -2515,6 +2358,5 @@ static void splash_adblock_zhStartProtection(void) {
         splash_adblock_zhStartProtection(); // 知乎：压制 ZHADSDK 开屏 window（7 次兜底自停）
         splash_adblock_xdStartProtection(); // 小度：压制开屏 window + 启动期 15s 摇一摇 shield
         splash_adblock_ndStartProtection(); // 百度网盘：压制开屏 window + 启动期 15s 摇一摇 shield
-        tx_installCompetitorHooks();   // 腾讯视频：竞品「广告终结者」39 条 hook C 复刻
     }
 }

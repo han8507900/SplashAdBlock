@@ -116,33 +116,3 @@
 + (void)requestReviewInScene:(id)scene;
 @end
 
-// -------- 腾讯视频开屏 + 片头广告（竞品「广告终结者」腾讯视频.dylib 反汇编确认，v0.6.3）--------
-// 竞品 constructor MSHookMessageEx 42 条（反汇编提取），核心几条全是开关判定/数据注入 setter：
-//   QADSplashSDK -isQADSplashEnabled (BOOL) -> NO  开屏总开关
-//   QADSplashWindow -setSplashViewController: -> ret
-//   QADPauseModel -setPauseAdItem: -> ret  片头广告数据（v0.6.3 真机从未命中）
-//   QADInsideAdxPauseItemView -setAdxPauseItem: -> ret  贴片广告数据（v0.6.3 真机从未命中）
-//   QNBQQPlayerPlugin -pauseVideoNeedAds: -> orig(参数强制 NO)  片头广告真正入口（v0.6.3 新增）
-@interface QADSplashSDK : NSObject
-- (BOOL)isQADSplashEnabled;
-@end
-@interface QADSplashWindow : UIWindow
-- (void)setSplashViewController:(id)vc;
-@end
-@interface QADPauseModel : NSObject
-- (void)setPauseAdItem:(id)item;
-@end
-@interface QADInsideAdxPauseItemView : UIView
-- (void)setAdxPauseItem:(id)item;
-@end
-@interface QNBQQPlayerPlugin : NSObject
-- (BOOL)pauseVideoNeedAds:(BOOL)needAds;
-@end
-@interface QADInsideVideoPauseItemView : UIView
-@end
-@interface QMTADSplitBelowPlayerView : UIView
-@end
-// v0.6.7 回退：QADViewController enableVideoAdPlay / QADSDKConfigUtils enableAdInPlayMode:adType:
-// 两条改判 NO 的 hook 导致腾讯视频启动几秒内闪退（v0.6.6 真机实证），已移除。
-// 教训：这两个不是京东 canShowLaunchADView 那种纯查询开关，而是参与播放器/SDK 状态机，
-// 改判 NO 会破坏内部流程 → 闪退。片头广告改走视图层或更保守方案，不再碰这两个判定。

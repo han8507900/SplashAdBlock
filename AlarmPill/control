@@ -1,8 +1,8 @@
 Package: com.yourname.alarmpill
 Name: 隐藏睡眠闹钟胶囊
-Version: 0.0.7
+Version: 0.0.8
 Architecture: iphoneos-arm64
-Description: 隐藏 iOS 17 锁屏时间下方的睡眠闹钟胶囊 + 锁屏「正在播放」播放器卡片（不影响音乐播放、时间日期）。事件驱动拦截（不轮询）；探测有上限、兜底扫描有额度。v0.0.7 用 CSActivityItemContentView 精准隐藏锁屏播放卡片（连 PLPlatterView 背景一起，不影响音乐播放/真实通知），带命中日志验证。适用于 RootHide 隐根环境。
+Description: 隐藏 iOS 17 锁屏时间下方的睡眠闹钟胶囊 + 锁屏「正在播放」播放器卡片（不影响音乐播放、时间日期）。事件驱动拦截（不轮询）；探测有上限、兜底扫描有额度。v0.0.8 定版：CSActivityItemContentView 精准隐藏锁屏播放卡片（连 PLPlatterView 背景一起，不影响音乐播放/时间日期/真实通知），已关日志删探针。适用于 RootHide 隐根环境。
 Maintainer: hzy
 Author: hzy
 Section: Tweaks

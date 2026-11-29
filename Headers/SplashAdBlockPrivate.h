@@ -142,3 +142,10 @@
 @end
 @interface QMTADSplitBelowPlayerView : UIView
 @end
+// v0.6.6：v0.6.5 精准 dump 实证的片头广告判定开关（官方"无广告"判定型，同京东 canShowLaunchADView）
+@interface QADViewController : UIViewController
+- (BOOL)enableVideoAdPlay;
+@end
+@interface QADSDKConfigUtils : NSObject
++ (BOOL)enableAdInPlayMode:(id)mode adType:(id)adType;
+@end

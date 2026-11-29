@@ -6,26 +6,34 @@
 @end
 
 // ============================================================================
-// 隐藏睡眠闹钟胶囊 + 锁屏播放器卡片 · v10（诊断版）
+// 隐藏睡眠闹钟胶囊 + 锁屏播放器卡片 · v11（诊断版 2 / v0.0.5）
 //
 // v9 之前：闹钟胶囊已定版（事件驱动 swizzle，无常驻轮询、探测有上限、
 //          扫描有额度、默认不写日志），视觉行为稳定，本次一字未改。
 //
-// v10 新增：隐藏锁屏「正在播放」卡片（LockPlayerContainerView）。
-//   · 历史视图树 dump（AxsCoverSheetDump.txt）实证：卡片顶层容器是
-//     LockPlayerContainerView（含封面 LockPlayerArtworkContainerView、
-//     进度条 LHHNowPlayingProgressView、播放/暂停/切歌按钮）。
-//     隐藏这个容器 = 整张卡片消失；音频由媒体后端负责，隐藏 UI 不影响播放。
-//   · 手法与闹钟完全一致：swizzle 目标类的 setHidden: / didMoveToWindow: /
-//     layoutSubviews，强制 hidden=YES + alpha=0 + 关交互（事件驱动，零轮询）。
-//   · 诊断版 AXS_DEBUG_LOG=1：记录 swizzle 是否装上、命中次数、锁屏时播放器
-//     视图树（[player][hit] / [player][tree]），确认命中与无残留后定版关日志删探针。
+// v10 诊断失败复盘（用户连抓 3 份日志都是同样 3 行、player=0、无任何 dump）：
+//   ① 锁屏 dump 有前置门槛：AxsScanOnce() 在 AxsFindCoverWindow() 找不到
+//      "CoverSheet" window 时直接 return 不写日志；AxsProbeBurst 未装好播放器时
+//      递归 4 次后也静默返回 —— 导致"通知触发了但日志没变化"，无法判读。
+//   ② 播放器类靠启动后 30s 探测窗口，而该类懒加载（没播放音乐时不在内存），
+//      30s give-up 自停后再不尝试安装，探测窗口与用户实际操作对不上。
 //
-// 省电/内存纪律（与 v9 一致）：
-//   · 无 NSTimer/CADisplayLink/常驻全树扫描；探测 1Hz 但封顶 30 次自停，
-//     装好即停；兜底扫描额度 3 次；锁屏仅一次性补装/扫描。
-//   · class_copyMethodList 配对 free；无全局可变集合；命中日志有 24 条封顶；
-//     dump 有 40 条封顶。常驻仅 1 个 Darwin 通知观察者（必要开销）。
+// v11 修正（本版）：诊断优先，保证一定产出可判读信息：
+//   · 日志改「追加写」+ 每次启动写分隔行，respring 不再清空历史。
+//   · 锁屏回调一进来【无条件】写通知名（到底哪个锁屏通知触发了一目了然）。
+//   · 同时监听 3 个 Darwin 通知：lockcomplete / lockstate / hasBlankedScreen。
+//   · 锁屏 0.5s 后全量 dump：所有 window 的类名/level/rootVC + 完整视图树
+//     （【不过滤类名】，前 160 条封顶），无论播放器类叫什么都能看到。
+//   · 启动时 + 锁屏时各做一次 runtime 类名枚举，列出所有含
+//     NowPlaying/Player/LHH/Transport 的已注册类，定位真实类名。
+//   · 播放器 swizzle 保留原手法（若类名正确即生效），并新增一批候选类名逐个
+//     objc_getClass 检查，记录存在与否。
+//   · 3s 节流避免多通知重复 dump。
+//
+// 省电/内存纪律（定版时恢复）：诊断版临时开日志 + 一次性 dump；定版
+//   AXS_DEBUG_LOG=0，关日志、删全部 dump/枚举探针，回到 v9 闹钟定版架构。
+//   常驻仅 Darwin 通知观察者；探测 1Hz 封顶 30 次自停；扫描额度 3 次；
+//   class_copyClassList / objc_copyClassList 均配对 free。
 // ============================================================================
 
 // 诊断日志：0 = 定版（不写文件 + 启动清残留）；1 = 排查用
@@ -38,7 +46,7 @@ static int AxsProbeAttempts = 0;
 static NSInteger AxsScanBudget = 3;             // 兜底扫描额度（每进程最多 3 次）
 static int AxsScanCount = 0;
 
-// —— 闹钟胶囊：原始实现 + swizzle 标志 ——
+// —— 闹钟胶囊：原始实现 + swizzle 标志（v9 定版逻辑，一字未改）——
 static BOOL AxsSwizzled = NO;
 static void (*AxsOrigSetHidden)(id, SEL, BOOL) = NULL;
 static void (*AxsOrigDidMove)(id, SEL) = NULL;
@@ -52,6 +60,7 @@ static void (*AxsPlayerOrigLayout)(id, SEL) = NULL;
 static int  AxsPlayerHitCount = 0;              // 命中日志封顶
 
 #if AXS_DEBUG_LOG
+// 追加写：respring 不清空历史，多次操作合并到同一文件。
 static void AxsLog(NSString *line) {
     NSString *s = [line stringByAppendingString:@"\n"];
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:AxsLogPath];
@@ -152,7 +161,7 @@ static void AxsStopProbeTimer(void) {
 #define AXS_PROBE_MAX 30
 
 // 类名判定用 C 字符串，避免每节点一次 NSString 分配。
-// 闹钟三目标 + 锁屏播放器顶层容器。
+// 闹钟三目标 + 锁屏播放器顶层容器（v10 候选，待 v11 dump 确认）。
 static BOOL AxsIsTargetView(UIView *v) {
     const char *n = object_getClassName(v);
     if (!n) return NO;
@@ -203,17 +212,89 @@ static void AxsScanOnce(void) {
 }
 
 #if AXS_DEBUG_LOG
-// 诊断专用：锁屏时dump播放器相关视图，确认是否还有其它类需要处理。40 条封顶。
-static int AxsPlayerDumpCount = 0;
-static void AxsDumpPlayerTree(UIView *v, int depth) {
-    if (!v || AxsPlayerDumpCount >= 40) return;
-    const char *n = object_getClassName(v);
-    if (n && (strstr(n, "Player") || strstr(n, "NowPlaying") || strstr(n, "LHH"))) {
-        AxsPlayerDumpCount++;
-        AXS_LOG(@"[player][tree] d=%d %s hidden=%d alpha=%.2f",
-                depth, n, v.hidden, v.alpha);
+// —— v11 诊断工具：类名枚举 + 全量 window/视图树 dump ——
+
+// 列出一批候选播放器类是否注册（含命中的直接标 *）
+static void AxsCheckCandidateClasses(void) {
+    static const char *cands[] = {
+        "LockPlayerContainerView", "LockPlayerArtworkContainerView",
+        "LHHNowPlayingProgressView", "LHHNowPlayingProgressKnobView",
+        "CSAdjunctItemView", "CSRemoteContentInlineView", "CSFixedFooterView",
+        "MPUNowPlayingView", "MPUNowPlayingAlbumArtworkView",
+        "NowPlayingView", "SBCoverSheetWindow", "SBCoverSheetPrimarySlidingViewController",
+        NULL
+    };
+    for (int i = 0; cands[i]; i++) {
+        AXS_LOG(@"[cls] %-48s %@", cands[i], objc_getClass(cands[i]) ? @"YES" : @"no");
     }
-    for (UIView *sub in v.subviews) AxsDumpPlayerTree(sub, depth + 1);
+}
+
+// runtime 枚举所有含播放器关键词的已注册类名（objc_copyClassList 配对 free）
+static void AxsDumpPlayerClassList(void) {
+    unsigned int n = 0;
+    Class *list = objc_copyClassList(&n);
+    int cnt = 0;
+    for (unsigned int i = 0; i < n; i++) {
+        const char *cn = class_getName(list[i]);
+        if (!cn) continue;
+        if (strstr(cn, "NowPlaying") || strstr(cn, "LockPlayer") ||
+            strstr(cn, "LHH") || strstr(cn, "TransportControl") ||
+            strstr(cn, "PlayerContainer")) {
+            AXS_LOG(@"[cls-list] %s", cn);
+            if (++cnt >= 80) break;
+        }
+    }
+    free(list);
+    AXS_LOG(@"[cls-list] done (%d shown)", cnt);
+}
+
+// 不过滤类名地 dump 视图树，前 160 条封顶
+static int AxsTreeDumpCount = 0;
+#define AXS_TREE_MAX 160
+static void AxsDumpTreeAll(UIView *v, int depth) {
+    if (!v || AxsTreeDumpCount >= AXS_TREE_MAX) return;
+    AxsTreeDumpCount++;
+    const char *n = object_getClassName(v) ?: "?";
+    AXS_LOG(@"[tree] d=%d %-42s h=%d a=%.2f f=%@", depth, n,
+            v.hidden, v.alpha, NSStringFromCGRect(v.frame));
+    for (UIView *sub in v.subviews) AxsDumpTreeAll(sub, depth + 1);
+}
+
+// dump 所有 window（类名/level/hidden/rootVC），并优先从 CoverSheet window dump 树
+static void AxsDumpLockState(void) {
+    AXS_LOG(@"=== [dump] begin ===");
+    AxsCheckCandidateClasses();
+    AxsDumpPlayerClassList();
+
+    UIApplication *app = [UIApplication sharedApplication];
+    NSMutableArray *wins = [NSMutableArray array];
+    UIWindow *coverWin = nil;
+    int idx = 0;
+    for (UIScene *sc in app.connectedScenes) {
+        if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+            const char *wc = object_getClassName(w) ?: "?";
+            const char *rc = object_getClassName(w.rootViewController) ?: "none";
+            AXS_LOG(@"[win#%d] cls=%s level=%.1f hidden=%d root=%s",
+                    idx++, wc, w.windowLevel, w.hidden, rc);
+            [wins addObject:w];
+            if (!coverWin && (strstr(wc, "CoverSheet") != NULL ||
+                              strstr(rc, "CoverSheet") != NULL)) coverWin = w;
+        }
+    }
+
+    AxsTreeDumpCount = 0;
+    if (coverWin) {
+        AXS_LOG(@"--- tree from COVER window ---");
+        AxsDumpTreeAll(coverWin, 0);
+    }
+    for (UIWindow *w in wins) {
+        if (AxsTreeDumpCount >= AXS_TREE_MAX) break;
+        if (w == coverWin) continue;
+        AXS_LOG(@"--- tree from %s ---", object_getClassName(w) ?: "?");
+        AxsDumpTreeAll(w, 0);
+    }
+    AXS_LOG(@"=== [dump] end (lines=%d) ===", AxsTreeDumpCount);
 }
 #endif
 
@@ -234,7 +315,7 @@ static void AxsInstallSwizzleIfReady(void) {
     AXS_LOG(@"=== [alarm] swizzle installed ===");
 }
 
-// 一旦播放器类出现，装播放器 swizzle
+// 一旦播放器类出现，装播放器 swizzle（v10 候选类名）
 static void AxsInstallPlayerSwizzleIfReady(void) {
     if (AxsPlayerSwizzled) return;
     Class cls = objc_getClass("LockPlayerContainerView");
@@ -298,21 +379,27 @@ static void AxsProbeBurst(int remaining) {
     });
 }
 
-// 锁屏完成事件：一次性兜底（非持续轮询）
-static void AxsOnLockComplete(CFNotificationCenterRef center, void *observer,
-                              CFStringRef name, const void *object,
-                              CFDictionaryRef userInfo) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+// 锁屏事件：无条件写通知名（判读关键），0.5s 后全量 dump，3s 节流
+static NSTimeInterval AxsLastLockEvent = 0;
+static void AxsOnLockEvent(CFNotificationCenterRef center, void *observer,
+                           CFStringRef name, const void *object,
+                           CFDictionaryRef userInfo) {
+    char buf[128] = "?";
+    if (name) CFStringGetCString(name, buf, sizeof(buf), kCFStringEncodingUTF8);
+    AXS_LOG(@"=== [notify] %s fired ===", buf);
+
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now - AxsLastLockEvent < 3.0) return;   // 多通知节流
+    AxsLastLockEvent = now;
+
+    // 每次锁屏都再尝试补装一次（不受 30s 探测窗口限制）
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if (AxsAllSwizzled()) {
-            AxsScanOnce();
-        } else {
-            AxsProbeBurst(4);
-        }
+        if (!AxsSwizzled) AxsInstallSwizzleIfReady();
+        if (!AxsPlayerSwizzled) AxsInstallPlayerSwizzleIfReady();
+        if (AxsAllSwizzled()) AxsScanOnce(); else AxsProbeBurst(4);
 #if AXS_DEBUG_LOG
-        // 诊断：dump 锁屏播放器视图树（播放音乐后锁屏才会出现）
-        UIWindow *cover = AxsFindCoverWindow();
-        if (cover) AxsDumpPlayerTree(cover, 0);
+        AxsDumpLockState();
 #endif
     });
 }
@@ -322,20 +409,28 @@ static void AxsOnLockComplete(CFNotificationCenterRef center, void *observer,
 - (void)applicationDidFinishLaunching:(id)application {
     %orig;
 #if AXS_DEBUG_LOG
-    [@"" writeToFile:AxsLogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    AXS_LOG(@"=== tweak v10 loaded (player DIAGNOSTIC build, debug=1) ===");
+    AXS_LOG(@"=== tweak v11 launched (DIAGNOSTIC-2, debug=1) ===");
+    // 启动时也枚举一次类名：即使用户操作时机不对，也能拿到播放器类名线索
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{
+        AXS_LOG(@"=== [dump] launch-time class scan ===");
+        AxsCheckCandidateClasses();
+        AxsDumpPlayerClassList();
+    });
 #else
     [[NSFileManager defaultManager] removeItemAtPath:AxsLogPath error:nil];
 #endif
 
-    CFNotificationCenterAddObserver(
-        CFNotificationCenterGetDarwinNotifyCenter(),
-        NULL,
-        &AxsOnLockComplete,
-        CFSTR("com.apple.springboard.lockcomplete"),
-        NULL,
-        CFNotificationSuspensionBehaviorDeliverImmediately
-    );
+    CFNotificationCenterRef nc = CFNotificationCenterGetDarwinNotifyCenter();
+    CFNotificationCenterAddObserver(nc, NULL, &AxsOnLockEvent,
+        CFSTR("com.apple.springboard.lockcomplete"), NULL,
+        CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(nc, NULL, &AxsOnLockEvent,
+        CFSTR("com.apple.springboard.lockstate"), NULL,
+        CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(nc, NULL, &AxsOnLockEvent,
+        CFSTR("com.apple.springboard.hasBlankedScreen"), NULL,
+        CFNotificationSuspensionBehaviorDeliverImmediately);
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
                    dispatch_get_main_queue(), ^{

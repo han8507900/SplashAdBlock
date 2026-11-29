@@ -5,7 +5,11 @@
 #import "SplashAdBlockPrivate.h"
 
 // ============================================================================
-// 通用屏蔽插件（v0.7.1）
+// 通用屏蔽插件（v0.7.2）
+//
+// v0.7.2：统一诊断日志目录 —— 日志优先写 /var/mobile/Documents/SplashAdBlock_<tag>.log，
+//         与隐藏闹钟插件的 AxsHideAlarmPill.log 同目录，用户一处看全部插件日志；
+//         沙盒严写不进的 App 自动回退自身沙盒 Documents。屏蔽逻辑一行未改。
 //
 // 已精准适配（v0.5.1 之前的屏蔽逻辑一行未改）：
 //  · 掌盟 com.tencent.ied.app.lolbible —— 广点通 GDT 开屏（透明化）
@@ -368,7 +372,7 @@ static BOOL splash_adblock_isNetdisk(void) {
 }
 
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.7.1"
+#define SPLASH_ADBLOCK_VERSION @"0.7.2"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -422,11 +426,30 @@ static NSString *splash_adblock_logName(void) {
     return [NSString stringWithFormat:@"SplashAdBlock_%@.log", splash_adblock_logTag()];
 }
 
-// 只写 App 沙盒 Documents（已验证目标 App 均可写），不再四路径全写。
+// v0.7.2：统一日志目录 —— 与 AlarmPill 的 AxsHideAlarmPill.log 同放
+// /var/mobile/Documents/，用户一个目录看全部插件日志，不用逐个 App 沙盒翻找。
+// 第三方 App 受各自沙盒约束，可能写不进该全局目录：先探测，可写则用统一目录，
+// 不可写回退 App 沙盒 Documents（保证不丢日志）。探测结果进程内缓存一次，零轮询。
+static NSString *splash_adblock_logDir(void) {
+    static NSString *dir = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *unified = @"/var/mobile/Documents";
+        NSString *probe = [unified stringByAppendingPathComponent:@".splashadblock_wtest"];
+        BOOL ok = [@"ok" writeToFile:probe atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        if (ok) {
+            [[NSFileManager defaultManager] removeItemAtPath:probe error:nil];
+            dir = unified;
+        } else {
+            NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+            dir = docs.firstObject ?: @"/tmp";
+        }
+    });
+    return dir;
+}
+
 static NSString *splash_adblock_logPath(void) {
-    NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString *dir = docs.firstObject ?: @"/tmp";
-    return [dir stringByAppendingPathComponent:splash_adblock_logName()];
+    return [splash_adblock_logDir() stringByAppendingPathComponent:splash_adblock_logName()];
 }
 
 // 本次进程是否已经写过首行（决定覆盖 vs 追加）。进程内只判定一次。
@@ -493,8 +516,7 @@ static void splash_adblock_pruneOldLogs(void) {
     }
     // 日志开启时，当前固定文件启动时截断为 0，保证「单文件、只含本次启动」。
     if (enabled) {
-        NSString *docDir = docs.firstObject ?: @"/tmp";
-        NSString *curPath = [docDir stringByAppendingPathComponent:current];
+        NSString *curPath = [splash_adblock_logDir() stringByAppendingPathComponent:current];
         if ([fm fileExistsAtPath:curPath]) {
             [@"" writeToFile:curPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         }

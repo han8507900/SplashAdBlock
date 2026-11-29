@@ -109,6 +109,14 @@
 // 实现上用 runtime 安装（NSClassFromString + method_setImplementation），
 // 因此这里不需要 @interface 声明；类/方法是否存在由安装函数检查并写日志。
 
+// -------- 央视频开屏（v0.7.3 真机日志确认）--------
+// 广告 VC = YSPSplashAdViewController，其 view 是全屏 UIView，直接挂在主 window 上，
+// 内含 ZDKaiPAdvertView（393x852 广告层）。全程只有 1 个 window（主界面 YSPTabBarController），
+// 因此不能降 window level，改为 viewDidAppear 时把整个广告 view 沉到主界面容器之下。
+@interface YSPSplashAdViewController : UIViewController
+- (void)viewDidAppear:(BOOL)animated;
+@end
+
 // -------- 评分弹窗 --------
 // 系统原生评分控制器（iOS 10.3+）。前向声明避免依赖 StoreKit 框架。
 @interface SKStoreReviewController : NSObject

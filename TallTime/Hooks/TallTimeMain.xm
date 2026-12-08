@@ -55,7 +55,6 @@ static BOOL talltime_fontDiagnosed = NO;
 static BOOL talltime_structureDumped = NO;
 static BOOL talltime_kidDumped = NO;
 static BOOL talltime_animDumped = NO;
-static BOOL talltime_displayDumped = NO;
 
 // ---------- 轻量日志（覆盖写单文件，SpringBoard 可写全局目录，失败回退自身沙盒） ----------
 static NSString *talltime_logPath(void) {

@@ -75,6 +75,11 @@ static NSString *talltime_logPath(void) {
     return path;
 }
 
+// v0.0.16 前置声明：applyAnimatingLabel 在 attributedBySlot 定义之前调用它。
+static NSAttributedString *talltime_attributedBySlot(NSAttributedString *attr, NSInteger slot,
+                                                     NSInteger wslot, CGFloat targetSize,
+                                                     CGFloat charWidth, BOOL *changed);
+
 static NSInteger talltime_logLines = 0;
 static void talltime_log(NSString *msg) {
     if (talltime_logLines++ >= 200) return;

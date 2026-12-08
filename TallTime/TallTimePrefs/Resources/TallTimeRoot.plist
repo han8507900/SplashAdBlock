@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>title</key><string>锁屏时间纵向拉高 v0.0.3</string>
+    <key>title</key><string>锁屏时间纵向拉高 v0.0.4</string>
     <key>items</key>
     <array>
         <dict>
@@ -28,7 +28,7 @@
         </dict>
         <dict>
             <key>cell</key><string>PSGroupCell</string>
-            <key>footerText</key><string>用 SF Adaptive Soft Numeric 字体预先烘焙出 17 档高度，数字变高但宽度不变，锁屏休眠/点亮时高度恒定。1.0 为原样，2.0 约为原高度的 2 倍。调整后无需注销，锁屏熄灭再点亮即可看到效果。长按锁屏编辑壁纸时插件自动让位。v0.0.3 诊断版会写 TallTime.log，定版后关闭。</string>
+            <key>footerText</key><string>用 SF Adaptive Soft Numeric 字体预先烘焙出 17 档加粗大字体，数字又大又粗又细长，宽度不溢出屏幕，锁屏休眠/点亮时高度恒定。1.0 为原样，2.0 为超大。调整后无需注销，锁屏熄灭再点亮即可看到效果。长按锁屏编辑壁纸时插件自动让位。v0.0.4 诊断版会写 TallTime.log，定版后关闭。</string>
         </dict>
 
     </array>

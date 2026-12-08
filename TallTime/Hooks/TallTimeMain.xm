@@ -10,6 +10,16 @@
 // ============================================================================
 // TallTime —— 锁屏时间纵向拉高（数字变高，宽度不变）
 //
+// v0.0.4 变更（重要）：
+//   v0.0.3 烘焙字体虽然字形变高，但字号始终 = 系统原字号(100pt)，label 的
+//   frame 被系统在 layout 时锁死在 ~119pt，超出部分被 layer 裁剪 → 用户看到
+//   "高度被锁定在某个范围"。且烘焙用 wght=400 导致笔画变细。
+//   v0.0.4 两处修正：
+//     ①字号放大 kTallTimeFontScale=1.35（100→135pt），让 label 重新 layout、
+//       frame 撑大到 ~160pt，突破裁剪；5 位数字宽 263×1.35≈355pt < 屏宽393pt。
+//     ②烘焙字重 wght=400→700（加粗），HGHT 档位上限 204→260，
+//       slot16 字形高 2.56x、宽高比 3.44，接近用户目标图（又大又粗又细长）。
+//
 // v0.0.3 方案变更（重要）：
 //   v0.0.1 用 label.transform = scaleY 硬拉 → 超出 bounds 被裁剪 + 熄屏被系统覆盖。
 //   v0.0.2 改用运行时给字体加 HGHT 可变轴 → 真机实测 asc100=ascH 完全相同，
@@ -28,10 +38,14 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.3";
+static NSString *const kTallTimeVersion = @"0.0.4";
 static const char kTallTimeOriginalTransformKey = 1;
 static const char kTallTimeMarkedLabelKey = 2;
+static const char kTallTimeOriginalSizeKey = 3;
 static const NSInteger kTallTimeSlotCount = 17;
+// 字号放大倍率：把 label frame 撑大，突破 119pt 裁剪。1.35 时 5 位数字宽度
+// 约 355pt < 屏宽 393pt，不溢出；配合 2.56x 字形高 = 约 3.4x 视觉高度。
+static const CGFloat kTallTimeFontScale = 1.35;
 
 // 递归防护：apply 内部改 font/attributedText 会再次进入 hook
 static NSInteger talltime_applyDepth = 0;
@@ -169,22 +183,23 @@ static UIFont *talltime_bakedFontForSlot(NSInteger slot, CGFloat size) {
     return nil;
 }
 
-static UIFont *talltime_fontBySlot(UIFont *base, NSInteger slot) {
+static UIFont *talltime_fontBySlot(UIFont *base, NSInteger slot, CGFloat targetSize) {
     if (!base) return nil;
-    CGFloat size = base.pointSize;
-    UIFont *baked = talltime_bakedFontForSlot(slot, size);
+    UIFont *baked = talltime_bakedFontForSlot(slot, targetSize);
     if (!baked) return base;
 
     if (!talltime_fontDiagnosed) {
         talltime_fontDiagnosed = YES;
         talltime_log([NSString stringWithFormat:
-            @"[TT][BAKE] sys=%@ size=%.1f -> slot=%ld font=%@ size=%.1f",
-            base.fontName ?: @"(nil)", size, (long)slot, baked.fontName ?: @"(nil)", baked.pointSize]);
+            @"[TT][BAKE] sys=%@ baseSize=%.1f -> slot=%ld font=%@ size=%.1f (target=%.1f)",
+            base.fontName ?: @"(nil)", base.pointSize, (long)slot,
+            baked.fontName ?: @"(nil)", baked.pointSize, targetSize]);
     }
     return baked;
 }
 
-static NSAttributedString *talltime_attributedBySlot(NSAttributedString *attr, NSInteger slot, BOOL *changed) {
+static NSAttributedString *talltime_attributedBySlot(NSAttributedString *attr, NSInteger slot,
+                                                     CGFloat targetSize, BOOL *changed) {
     if (!attr || attr.length == 0) return attr;
     NSMutableAttributedString *m = [attr mutableCopy];
     __block BOOL did = NO;
@@ -192,7 +207,7 @@ static NSAttributedString *talltime_attributedBySlot(NSAttributedString *attr, N
                usingBlock:^(id value, NSRange range, BOOL *stop) {
         if (![value isKindOfClass:[UIFont class]]) return;
         UIFont *font = (UIFont *)value;
-        UIFont *newFont = talltime_fontBySlot(font, slot);
+        UIFont *newFont = talltime_fontBySlot(font, slot, targetSize);
         if (newFont && ![newFont isEqual:font]) {
             [m addAttribute:NSFontAttributeName value:newFont range:range];
             did = YES;
@@ -210,6 +225,30 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
 
     CGFloat scale = talltime_currentScale();
     NSInteger slot = talltime_slotForScale(scale);
+
+    // 锁定原始系统字号：首次命中时记下系统 label 的字号，之后所有放大都基于它，
+    // 绝不从"已被我们放大的字体"再次放大（避免 layout 反复触发导致无限增大）。
+    CGFloat systemSize = 0;
+    NSNumber *savedSize = objc_getAssociatedObject(label, &kTallTimeOriginalSizeKey);
+    if (savedSize) {
+        systemSize = [savedSize doubleValue];
+    } else {
+        UIFont *probeFont = nil;
+        if ([label isKindOfClass:[UILabel class]]) {
+            UILabel *l = (UILabel *)label;
+            probeFont = l.font;
+            if (!probeFont && l.attributedText.length) {
+                NSDictionary *attrs = [l.attributedText attributesAtIndex:0 effectiveRange:NULL];
+                id f = attrs[NSFontAttributeName];
+                if ([f isKindOfClass:[UIFont class]]) probeFont = f;
+            }
+        } else if ([label respondsToSelector:@selector(font)]) {
+            @try { probeFont = [label valueForKey:@"font"]; } @catch (NSException *e) {}
+        }
+        systemSize = probeFont.pointSize > 0 ? probeFont.pointSize : 100.0;
+        objc_setAssociatedObject(label, &kTallTimeOriginalSizeKey, @(systemSize), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    CGFloat targetSize = systemSize * kTallTimeFontScale;
 
     // 清掉 v0.0.1 遗留的 scaleY transform，避免与烘焙字体方案叠加
     NSValue *old = objc_getAssociatedObject(label, &kTallTimeOriginalTransformKey);
@@ -229,28 +268,45 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
         NSAttributedString *attr = l.attributedText;
         if (attr.length) {
             BOOL changed = NO;
-            NSAttributedString *newAttr = talltime_attributedBySlot(attr, slot, &changed);
+            NSAttributedString *newAttr = talltime_attributedBySlot(attr, slot, targetSize, &changed);
             if (changed) {
                 l.attributedText = newAttr;
             } else if (l.font) {
-                UIFont *f = talltime_fontBySlot(l.font, slot);
+                UIFont *f = talltime_fontBySlot(l.font, slot, targetSize);
                 if (f && ![f isEqual:l.font]) l.font = f;
             }
         } else if (l.font) {
-            UIFont *f = talltime_fontBySlot(l.font, slot);
+            UIFont *f = talltime_fontBySlot(l.font, slot, targetSize);
             if (f && ![f isEqual:l.font]) l.font = f;
         }
     } else if ([label respondsToSelector:@selector(font)]) {
         @try {
             UIFont *base = [label valueForKey:@"font"];
-            UIFont *f = talltime_fontBySlot(base, slot);
+            UIFont *f = talltime_fontBySlot(base, slot, targetSize);
             if (f && ![f isEqual:base]) [label setValue:f forKey:@"font"];
         } @catch (NSException *e) {}
     }
 
     talltime_applyDepth--;
 
-    // 字形变高后可能超出 label bounds，允许溢出避免被裁剪
+    // 关键：系统 layoutSubviews 把 label frame 高度锁在固定值(~119pt)，而字形
+    // 放大后超出 bounds 的部分 UILabel 根本不绘制 → 用户看到"高度被锁定"。
+    // 这里在 %orig 之后主动把 frame 高度撑到字体的真实 lineHeight。改 frame
+    // 本身不会触发 layoutSubviews（只有 setNeedsLayout 才会），故不会循环。
+    UIFont *measureFont = nil;
+    if ([label isKindOfClass:[UILabel class]]) {
+        measureFont = ((UILabel *)label).font;
+    } else if ([label respondsToSelector:@selector(font)]) {
+        @try { measureFont = [label valueForKey:@"font"]; } @catch (NSException *e) {}
+    }
+    if (measureFont) {
+        CGFloat neededH = ceil(measureFont.lineHeight) + 6.0;
+        CGRect f = label.frame;
+        if (f.size.height < neededH) {
+            f.size.height = neededH;
+            label.frame = f;
+        }
+    }
     label.clipsToBounds = NO;
     UIView *parent = label.superview;
     if (parent) parent.clipsToBounds = NO;

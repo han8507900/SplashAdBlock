@@ -23,8 +23,8 @@
 
 static NSString *const kTallTimeVersion = @"0.0.1";
 // ARC 下 associated object 的 key 必须是 const void *，用静态 char 取地址
-static const char kTallTimeOriginalTransformKey;
-static const char kTallTimeLastScaleKey;
+static const char kTallTimeOriginalTransformKey = 0;
+static const char kTallTimeLastScaleKey = 0;
 
 // ---------- 轻量日志（覆盖写单文件，SpringBoard 可写全局目录，失败回退自身沙盒） ----------
 static NSString *talltime_logPath(void) {

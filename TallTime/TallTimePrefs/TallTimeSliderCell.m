@@ -75,7 +75,13 @@
 }
 
 - (void)talltime_updateLabel {
-    NSString *value = [NSString stringWithFormat:@"%.1fx", self.slider.value];
+    NSString *unit = [self.specifier propertyForKey:@"unit"] ?: @"x";
+    NSString *value;
+    if ([unit isEqualToString:@"pt"]) {
+        value = [NSString stringWithFormat:@"%.0fpt", self.slider.value];
+    } else {
+        value = [NSString stringWithFormat:@"%.1f%@", self.slider.value, unit];
+    }
     self.valueLabel.text = value;
     self.slider.accessibilityValue = value;
 }

@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>title</key><string>锁屏时间纵向拉高 v0.0.5</string>
+    <key>title</key><string>锁屏时间纵向拉高 v0.0.6</string>
     <key>items</key>
     <array>
         <dict>
@@ -25,6 +25,18 @@
             <key>default</key><real>1.0</real>
             <key>min</key><real>1.0</real>
             <key>max</key><real>5.0</real>
+            <key>unit</key><string>x</string>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSTitleValueCell</string>
+            <key>cellClass</key><string>TallTimeSliderCell</string>
+            <key>label</key><string>数字宽度</string>
+            <key>key</key><string>charWidth</string>
+            <key>defaults</key><string>com.hzy.talltime</string>
+            <key>default</key><real>1.0</real>
+            <key>min</key><real>0.6</real>
+            <key>max</key><real>1.6</real>
+            <key>unit</key><string>x</string>
         </dict>
         <dict>
             <key>cell</key><string>PSTitleValueCell</string>
@@ -35,10 +47,22 @@
             <key>default</key><real>3.0</real>
             <key>min</key><real>1.0</real>
             <key>max</key><real>5.0</real>
+            <key>unit</key><string>x</string>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSTitleValueCell</string>
+            <key>cellClass</key><string>TallTimeSliderCell</string>
+            <key>label</key><string>上下位置</string>
+            <key>key</key><string>topOffset</string>
+            <key>defaults</key><string>com.hzy.talltime</string>
+            <key>default</key><real>0.0</real>
+            <key>min</key><real>-120.0</real>
+            <key>max</key><real>120.0</real>
+            <key>unit</key><string>pt</string>
         </dict>
         <dict>
             <key>cell</key><string>PSGroupCell</string>
-            <key>footerText</key><string>数字高度 1.0 为原样，5.0 为约 5 倍高（只变高不变宽，宽度不溢出）。数字粗度 1.0~5.0 独立调节笔画粗细。锁屏休眠/点亮时高度恒定，调整后无需注销，熄灭再点亮即可看到效果。长按锁屏编辑壁纸时插件自动让位。v0.0.5 诊断版会写 TallTime.log，定版后关闭。</string>
+            <key>footerText</key><string>数字高度 1.0 原样、5.0 约 5 倍高（只变高不变宽）。数字宽度 0.6~1.6 横向缩放。数字粗度 1.0~5.0 调笔画粗细。上下位置 -120~120pt 正数下移、负数上移。锁屏休眠/点亮恒定，调整后无需注销，熄灭再点亮即可看到效果。长按锁屏编辑壁纸时插件自动让位。v0.0.6 诊断版会写 TallTime.log，定版后关闭。</string>
         </dict>
 
     </array>

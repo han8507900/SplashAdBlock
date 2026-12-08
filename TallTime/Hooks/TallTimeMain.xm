@@ -28,10 +28,11 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.5";
+static NSString *const kTallTimeVersion = @"0.0.6";
 static const char kTallTimeOriginalTransformKey = 1;
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeOriginalSizeKey = 3;
+static const char kTallTimeOriginalOriginYKey = 4;
 static const NSInteger kTallTimeSlotCount = 17;        // 高度档 0..16 (scale 1..5)
 static const NSInteger kTallTimeWeightSlotCount = 5;   // 粗度档 0..4 (weight 1..5)
 // 字号放大倍率：撑大 label frame 突破系统 119pt 裁剪。字形宽度由 HGHT 轴决定
@@ -40,6 +41,7 @@ static const CGFloat kTallTimeFontScale = 1.35;
 
 static NSInteger talltime_applyDepth = 0;
 static BOOL talltime_fontDiagnosed = NO;
+static BOOL talltime_structureDumped = NO;
 
 // ---------- 轻量日志（覆盖写单文件，SpringBoard 可写全局目录，失败回退自身沙盒） ----------
 static NSString *talltime_logPath(void) {
@@ -163,6 +165,26 @@ static CGFloat talltime_currentWeight(void) {
     return w;
 }
 
+// charWidth 0.6~1.6：字形宽度倍率（transform.scaleX，仅横向，不碰高度）
+static CGFloat talltime_currentCharWidth(void) {
+    id value = [[TallTimeConfig talltime_shared] talltime_valueForKey:@"charWidth"
+                                                        defaultValue:@1.0];
+    CGFloat w = [value isKindOfClass:[NSNumber class]] ? [value doubleValue] : 1.0;
+    if (!isfinite(w) || w < 0.6) w = 0.6;
+    if (w > 1.6) w = 1.6;
+    return w;
+}
+
+// topOffset -120~120：时间整体垂直位置（label.origin.y 偏移，正值下移）
+static CGFloat talltime_currentTopOffset(void) {
+    id value = [[TallTimeConfig talltime_shared] talltime_valueForKey:@"topOffset"
+                                                        defaultValue:@0.0];
+    CGFloat v = [value isKindOfClass:[NSNumber class]] ? [value doubleValue] : 0.0;
+    if (!isfinite(v) || v < -120.0) v = -120.0;
+    if (v > 120.0) v = 120.0;
+    return v;
+}
+
 // stretchScale 1.0~5.0 -> slot 0~16
 static NSInteger talltime_slotForScale(CGFloat scale) {
     NSInteger slot = (NSInteger)lround((scale - 1.0) / 4.0 * (double)(kTallTimeSlotCount - 1));
@@ -230,6 +252,58 @@ static NSAttributedString *talltime_attributedBySlot(NSAttributedString *attr, N
     return did ? m : attr;
 }
 
+// 一次性结构诊断：dump 首次命中时 label 的分层/遮罩/属性分段，定位水平分界线根因。
+// 只跑一次，日志里 [TT][DUMP*] 前缀。
+static void talltime_dumpStructure(UIView *label) {
+    if (talltime_structureDumped) return;
+    talltime_structureDumped = YES;
+
+    // 1) attributedText 各 run 的颜色/阴影/字体分段
+    if ([label isKindOfClass:[UILabel class]]) {
+        NSAttributedString *attr = ((UILabel *)label).attributedText;
+        talltime_log([NSString stringWithFormat:@"[TT][DUMP1] class=%@ attrLen=%lu",
+                      NSStringFromClass([label class]), (unsigned long)attr.length]);
+        [attr enumerateAttributesInRange:NSMakeRange(0, attr.length) options:0
+                              usingBlock:^(NSDictionary *attrs, NSRange range, BOOL *stop) {
+            id fg = attrs[NSForegroundColorAttributeName];
+            id sh = attrs[NSShadowAttributeName];
+            UIFont *fn = attrs[NSFontAttributeName];
+            talltime_log([NSString stringWithFormat:
+                @"[TT][DUMP1] run{%lu,%lu} fg=%@ shadow=%@ font=%@",
+                (unsigned long)range.location, (unsigned long)range.length,
+                fg ?: @"nil", sh ?: @"nil", fn.fontName ?: @"nil"]);
+        }];
+    }
+
+    // 2) layer.mask / sublayers / contents
+    CALayer *layer = label.layer;
+    talltime_log([NSString stringWithFormat:
+        @"[TT][DUMP2] layer=%@ mask=%@ maskFrame=%@ contents=%@ masksToBounds=%d",
+        NSStringFromClass([layer class]),
+        layer.mask ? NSStringFromClass([layer.mask class]) : @"nil",
+        layer.mask ? NSStringFromCGRect(layer.mask.frame) : @"nil",
+        layer.contents ? @"YES" : @"nil", layer.masksToBounds]);
+    NSArray *subs = layer.sublayers;
+    talltime_log([NSString stringWithFormat:@"[TT][DUMP2] sublayers=%lu",
+                  (unsigned long)subs.count]);
+    for (NSUInteger i = 0; i < subs.count && i < 8; i++) {
+        CALayer *sl = subs[i];
+        talltime_log([NSString stringWithFormat:@"[TT][DUMP2] sub[%lu]=%@ frame=%@ contents=%@",
+                      (unsigned long)i, NSStringFromClass([sl class]),
+                      NSStringFromCGRect(sl.frame), sl.contents ? @"YES" : @"nil"]);
+    }
+
+    // 3) 父视图链（分界线可能来自上层 gradient view）
+    UIView *cur = label.superview;
+    NSInteger guard = 0;
+    while (cur && guard++ < 5) {
+        talltime_log([NSString stringWithFormat:@"[TT][DUMP3] super%ld=%@ frame=%@ subviews=%lu",
+                      (long)guard, NSStringFromClass([cur class]),
+                      NSStringFromCGRect(cur.frame), (unsigned long)cur.subviews.count]);
+        cur = cur.superview;
+    }
+}
+
 // 核心：把目标 label 的字体替换为当前高度/粗度档位的烘焙字体
 static void talltime_applyToLabel(UIView *label, NSString *where) {
     if (!label || talltime_applyDepth > 0) return;
@@ -261,6 +335,10 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
         }
         systemSize = probeFont.pointSize > 0 ? probeFont.pointSize : 100.0;
         objc_setAssociatedObject(label, &kTallTimeOriginalSizeKey, @(systemSize), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(label, &kTallTimeOriginalOriginYKey, @(label.frame.origin.y),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // 首次命中、字体尚未被替换时 dump 原始分层结构（定位水平分界线根因）
+        talltime_dumpStructure(label);
     }
     CGFloat targetSize = systemSize * kTallTimeFontScale;
 
@@ -321,10 +399,21 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     UIView *parent = label.superview;
     if (parent) parent.clipsToBounds = NO;
 
+    // 宽度：横向 transform.scaleX（只改宽度不动高度）。每次从 identity 重建，避免累加。
+    // 位置：以首次记录的系统原始 y 为基准 + topOffset，避免 layout 反复触发累加。
+    CGFloat charWidth = talltime_currentCharWidth();
+    CGFloat topOffset = talltime_currentTopOffset();
+    label.transform = CGAffineTransformMakeScale(charWidth, 1.0);
+    NSNumber *savedY = objc_getAssociatedObject(label, &kTallTimeOriginalOriginYKey);
+    CGFloat baseY = savedY ? [savedY doubleValue] : label.frame.origin.y;
+    CGRect nf = label.frame;
+    nf.origin.y = baseY + topOffset;
+    label.frame = nf;
+
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     talltime_log([NSString stringWithFormat:
-        @"[TT][SLOT] label=%@ slot=%ld wslot=%ld scale=%.2f weight=%.2f frame=%@ via=%@",
-        NSStringFromClass([label class]), (long)slot, (long)wslot, scale, weight,
+        @"[TT][SLOT] label=%@ slot=%ld wslot=%ld scale=%.2f weight=%.2f width=%.2f top=%.0f frame=%@ via=%@",
+        NSStringFromClass([label class]), (long)slot, (long)wslot, scale, weight, charWidth, topOffset,
         NSStringFromCGRect(label.frame), where]);
 }
 
@@ -401,10 +490,11 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
         [TallTimeConfig talltime_shared];
         talltime_registerBakedFonts();
         talltime_log([NSString stringWithFormat:
-            @"=== TallTime v%@ ctor pid=%d enabled=%d scale=%.2f slot=%ld weight=%.2f wslot=%ld ===",
+            @"=== TallTime v%@ ctor pid=%d enabled=%d scale=%.2f slot=%ld weight=%.2f wslot=%ld width=%.2f top=%.0f ===",
             kTallTimeVersion, getpid(),
             [[TallTimeConfig talltime_shared] talltime_isEnabled],
             talltime_currentScale(), (long)talltime_slotForScale(talltime_currentScale()),
-            talltime_currentWeight(), (long)talltime_weightSlot(talltime_currentWeight())]);
+            talltime_currentWeight(), (long)talltime_weightSlot(talltime_currentWeight()),
+            talltime_currentCharWidth(), talltime_currentTopOffset()]);
     }
 }

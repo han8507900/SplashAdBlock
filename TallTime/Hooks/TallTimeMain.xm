@@ -36,7 +36,7 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.11";
+static NSString *const kTallTimeVersion = @"0.0.12";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeRevealedKey = 9;   // kid0 已被我们显示出来（幂等标记）
 static const char kTallTimeAnimKey = 10;      // _UIAnimatingLabel 已标记（真正显示层）
@@ -74,7 +74,7 @@ static NSString *talltime_logPath(void) {
 
 static NSInteger talltime_logLines = 0;
 static void talltime_log(NSString *msg) {
-    if (talltime_logLines++ >= 120) return;
+    if (talltime_logLines++ >= 200) return;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         [@"" writeToFile:talltime_logPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -176,13 +176,14 @@ static CGFloat talltime_currentWeight(void) {
     return w;
 }
 
-// charWidth 0.6~1.6：字形宽度倍率（transform.scaleX，仅横向，不碰高度）
+// charWidth 0.6~5.0：字形宽度倍率（CoreText 字形矩阵，仅横向，不碰高度）
+// v0.0.12：上限 1.6 -> 5.0，让用户试极限宽度。
 static CGFloat talltime_currentCharWidth(void) {
     id value = [[TallTimeConfig talltime_shared] talltime_valueForKey:@"charWidth"
                                                         defaultValue:@1.0];
     CGFloat w = [value isKindOfClass:[NSNumber class]] ? [value doubleValue] : 1.0;
     if (!isfinite(w) || w < 0.6) w = 0.6;
-    if (w > 1.6) w = 1.6;
+    if (w > 5.0) w = 5.0;
     return w;
 }
 
@@ -722,12 +723,12 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
 
     // 系统 layout 把 label frame 锁在固定值，字形放大后超出 bounds 不绘制。
     // 在 %orig 之后按字体真实 lineHeight 撑大 frame；改 frame 不触发 layoutSubviews。
-    UIFont *measureFont = nil;
-    if ([label isKindOfClass:[UILabel class]]) {
-        measureFont = ((UILabel *)label).font;
-    } else if ([label respondsToSelector:@selector(font)]) {
-        @try { measureFont = [label valueForKey:@"font"]; } @catch (NSException *e) {}
-    }
+    // v0.0.12 关键解耦：测高度必须用【不含宽度矩阵】的纯烘焙字体。
+    // 之前用 label.font（已含 scaleX 宽度矩阵），CoreText 的 matrix 会连带改变
+    // ascent/descent/lineHeight —— 宽度滑块一动，lineHeight 跟着变，撑出来的
+    // frame 高度也跟着变，于是视觉上"调宽度时数字高度也变了"。
+    // 数字实际高度由 HGHT 烘焙字形决定，与宽度矩阵无关，这里只取纯字体的行高。
+    UIFont *measureFont = talltime_bakedFontForSlot(slot, wslot, targetSize);
     if (measureFont) {
         CGFloat neededH = ceil(measureFont.lineHeight) + 6.0;
         CGRect f = label.frame;

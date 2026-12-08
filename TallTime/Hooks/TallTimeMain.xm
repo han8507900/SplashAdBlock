@@ -28,7 +28,7 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.8";
+static NSString *const kTallTimeVersion = @"0.0.9";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeOriginalSizeKey = 3;
 static const char kTallTimeOriginalOriginYKey = 4;
@@ -41,6 +41,7 @@ static const CGFloat kTallTimeFontScale = 1.35;
 static NSInteger talltime_applyDepth = 0;
 static BOOL talltime_fontDiagnosed = NO;
 static BOOL talltime_structureDumped = NO;
+static BOOL talltime_kidDumped = NO;
 
 // ---------- 轻量日志（覆盖写单文件，SpringBoard 可写全局目录，失败回退自身沙盒） ----------
 static NSString *talltime_logPath(void) {
@@ -274,6 +275,55 @@ static NSAttributedString *talltime_attributedBySlot(NSAttributedString *attr, N
     return did ? m : attr;
 }
 
+// v0.0.9 分界线根治：
+// DUMP4 实证 SBUILegibilityLabel 内部有两层子视图：
+//   kid0 = 隐藏的 UILabel (font=.SFSoftTime-Semibold, attrLen=5) —— 这是 legibility 层用的字体源
+//   kid1 = SBUILegibilityView —— 真正绘制到屏幕的层，内部用"主文字层 + legibility 阴影层"双绘制
+// 外层 label 的 font/attributedText 我们已经换成烘焙字体，但 kid0 这个隐藏源还是系统字体，
+// 导致 SBUILegibilityView 用它画出的一层是原字体高度、另一层是烘焙字体高度，基线对齐后
+// 出现上浅下深的水平分界线。
+// 解法：递归把 label 整棵子视图树里所有持有 font/attributedText 的对象（含隐藏的 kid0）
+// 全部换成同一套烘焙字体 + 宽度矩阵，让两层字体一致，分界线自然消失。
+static void talltime_unifyChildFonts(UIView *view, NSInteger slot, NSInteger wslot,
+                                     CGFloat targetSize, CGFloat charWidth, NSInteger depth) {
+    if (!view || depth > 4) return;
+    for (UIView *kid in view.subviews) {
+        talltime_applyDepth++;
+        @try {
+            // 有 attributedText 的就替换其中的字体
+            if ([kid respondsToSelector:@selector(attributedText)]) {
+                NSAttributedString *ka = [kid valueForKey:@"attributedText"];
+                if (ka.length) {
+                    BOOL kch = NO;
+                    NSAttributedString *knew = talltime_attributedBySlot(ka, slot, wslot, targetSize, charWidth, &kch);
+                    if (kch) [kid setValue:knew forKey:@"attributedText"];
+                }
+            }
+            // 有 font 的直接替换（含隐藏的 kid0 测量标签）
+            if ([kid respondsToSelector:@selector(font)]) {
+                UIFont *kf = [kid valueForKey:@"font"];
+                if (kf) {
+                    UIFont *knew = talltime_fontBySlot(kf, slot, wslot, targetSize, charWidth);
+                    if (knew && ![knew isEqual:kf]) [kid setValue:knew forKey:@"font"];
+                }
+            }
+        } @catch (NSException *e) {}
+        talltime_applyDepth--;
+
+        if (!talltime_kidDumped) {
+            talltime_kidDumped = YES;
+            NSString *kfont = @"-";
+            if ([kid respondsToSelector:@selector(font)]) {
+                @try { UIFont *f = [kid valueForKey:@"font"]; kfont = f.fontName ?: @"nilFont"; } @catch (NSException *e) {}
+            }
+            talltime_log([NSString stringWithFormat:@"[TT][KIDFIX] kid=%@ hidden=%d fontAfter=%@",
+                          NSStringFromClass([kid class]), kid.hidden, kfont]);
+        }
+        // 递归一层，覆盖 SBUILegibilityView 可能持有的更深层 label
+        talltime_unifyChildFonts(kid, slot, wslot, targetSize, charWidth, depth + 1);
+    }
+}
+
 // 一次性结构诊断：dump 首次命中时 label 的分层/遮罩/属性分段，定位水平分界线根因。
 // 只跑一次，日志里 [TT][DUMP*] 前缀。
 static void talltime_dumpStructure(UIView *label) {
@@ -421,6 +471,10 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     }
 
     talltime_applyDepth--;
+
+    // v0.0.9：统一整棵子视图树的字体（含 SBUILegibilityLabel 内部隐藏的 kid0 测量标签
+    // 和 SBUILegibilityView 内的绘制层），消除因两层字体不一致导致的水平分界线。
+    talltime_unifyChildFonts(label, slot, wslot, targetSize, charWidth, 0);
 
     // 系统 layout 把 label frame 锁在固定值，字形放大后超出 bounds 不绘制。
     // 在 %orig 之后按字体真实 lineHeight 撑大 frame；改 frame 不触发 layoutSubviews。

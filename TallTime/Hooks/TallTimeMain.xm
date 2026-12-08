@@ -737,13 +737,17 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     nf.origin.y = baseY + topOffset;
     label.frame = nf;
 
-    // v0.0.16 宽度：所有 frame/bounds 几何算完后，最后一步才写 view.transform.scaleX。
-    // transform 只作用于渲染层，不改 advance width/bounds → 不触发 relayout、不偏移、
-    // 高度恒定；作用在 _UIAnimatingLabel / SBUILegibilityLabel 本体（显示层）。
-    CGAffineTransform want = fabs(charWidth - 1.0) > 0.001
-        ? CGAffineTransformMakeScale(charWidth, 1.0) : CGAffineTransformIdentity;
-    if (!CGAffineTransformEqualToTransform(label.transform, want)) {
-        label.transform = want;
+    // v0.0.16 宽度：所有 frame/bounds 几何算完后最后一步才写 view.transform.scaleX。
+    // transform 只作用于渲染层，不改 advance width/bounds → 不触发 relayout、不偏移、高度恒定。
+    // 只对 _UIAnimatingLabel（日志 DSP: subs=0 的独立显示层）设；SBUILegibilityLabel 这条链
+    // 的显示层是 kid0，宽度交给 syncRevealFrame 设在 kid0 上 —— 分层各设一次，
+    // 避免外层+内层同时缩放导致 scaleX²（5X 变 25X）。
+    if ([NSStringFromClass([label class]) isEqualToString:@"_UIAnimatingLabel"]) {
+        CGAffineTransform want = fabs(charWidth - 1.0) > 0.001
+            ? CGAffineTransformMakeScale(charWidth, 1.0) : CGAffineTransformIdentity;
+        if (!CGAffineTransformEqualToTransform(label.transform, want)) {
+            label.transform = want;
+        }
     }
 
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);

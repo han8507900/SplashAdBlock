@@ -10,27 +10,28 @@
 // ============================================================================
 // TallTime —— 锁屏时间纵向拉高（数字变高，宽度不变）
 //
-// v0.0.2 方案变更（重要）：
-//   v0.0.1 用 label.transform = scaleY 硬拉，两个问题：
-//     1) transform 以 center 为锚点，高度翻倍后上下各溢出 ~60pt，超出 label 父
-//        视图 bounds 被裁剪，看起来"被局限在某个框里"；
-//     2) iOS 17 锁屏在休眠/点亮时用系统可变字体 SF Adaptive Soft Numeric 的
-//        HGHT 轴做放大/缩小动画，会重新设置 label 字体，覆盖我们的 transform。
-//   v0.0.2 改为直接控制字体的 HGHT 轴（100~500）：
-//     - 字形本身变高，由字体度量驱动布局，不溢出 bounds、不被裁剪；
-//     - hook label 的字体设置时机强制 HGHT，系统的锁屏动画改 HGHT 也被我们覆盖，
-//       所以休眠/点亮时高度恒定，不再"等比例缩小"。
-//   用户提供的 axs66.otf 经解析正是该字体的完整可变版本（HGHT/wdth/wght/SOFT），
-//   随包注册后作为 descriptor 来源，确保 HGHT 轴可用。
+// v0.0.3 方案变更（重要）：
+//   v0.0.1 用 label.transform = scaleY 硬拉 → 超出 bounds 被裁剪 + 熄屏被系统覆盖。
+//   v0.0.2 改用运行时给字体加 HGHT 可变轴 → 真机实测 asc100=ascH 完全相同，
+//          因为 iOS 把 .SF Adaptive Soft Numeric 当系统私有字体，锁定了可变轴，
+//          fontWithDescriptor 返回的还是 hg100wd 静态实例，滑条拉动视觉无变化。
+//   v0.0.3（本版）改为**离线烘焙**：用 fontTools 把 axs66.otf 的可变 HGHT 轴
+//          按 17 个档位预烘焙成 17 个独立静态字体 TallTimeNum0~16.otf
+//          （字形高度从 1.00x 线性到 2.01x，宽度几乎不变）。运行时按滑条
+//          选档位、直接 fontWithName 加载——字形提前算好，不依赖运行时可变轴
+//          API，滑条一定生效。17 个字体共 ~292KB。
 //
-// 滑条 stretchScale 1.0~2.0 -> HGHT 100~500。
+// 滑条 stretchScale 1.0~2.0 -> slot 0~16（round((scale-1)*16)）。
 // 编辑态：沿 superview 链检测 usesEditingLayout / Editing / Switcher / Gallery，
 //         命中则完全旁路，不改变系统长按编辑壁纸时的字体预览。
+// 低耗电：无 NSTimer/CADisplayLink/轮询，只在 layout/setFont/setAttributedText
+//         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.2";
+static NSString *const kTallTimeVersion = @"0.0.3";
 static const char kTallTimeOriginalTransformKey = 1;
 static const char kTallTimeMarkedLabelKey = 2;
+static const NSInteger kTallTimeSlotCount = 17;
 
 // 递归防护：apply 内部改 font/attributedText 会再次进入 hook
 static NSInteger talltime_applyDepth = 0;
@@ -56,7 +57,7 @@ static NSString *talltime_logPath(void) {
 
 static NSInteger talltime_logLines = 0;
 static void talltime_log(NSString *msg) {
-    if (talltime_logLines++ >= 160) return;   // 封顶，避免刷屏
+    if (talltime_logLines++ >= 120) return;   // 封顶，避免刷屏
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         [@"" writeToFile:talltime_logPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -70,25 +71,23 @@ static void talltime_log(NSString *msg) {
     }
 }
 
-static void talltime_registerFont(void) {
-    NSString *path = talltime_resourcePath(@"/Library/Application Support/TallTime/axs66.otf");
-    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
-        talltime_log([NSString stringWithFormat:@"[TT][FONT] missing=%@", path]);
-        return;
+// 烘焙字体是通用字体（名字 TallTimeNum0~16，非 .SF 系统私有字体），
+// 无需注册即可用 fontWithName 加载；这里仍注册一次以确保 descriptor 可用。
+static void talltime_registerBakedFonts(void) {
+    NSString *dir = talltime_resourcePath(@"/Library/Application Support/TallTime");
+    NSInteger okCount = 0;
+    for (NSInteger i = 0; i < kTallTimeSlotCount; i++) {
+        NSString *fn = [NSString stringWithFormat:@"TallTimeNum%ld.otf", (long)i];
+        NSString *path = [dir stringByAppendingPathComponent:fn];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) continue;
+        NSURL *url = [NSURL fileURLWithPath:path];
+        CFErrorRef err = NULL;
+        BOOL ok = CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, &err);
+        if (ok) okCount++;
+        if (err) CFRelease(err);
     }
-    NSURL *url = [NSURL fileURLWithPath:path];
-    CFErrorRef error = NULL;
-    BOOL ok = CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, &error);
-    if (!ok && error) {
-        // Already registered / same family as system font is fine.
-        CFStringRef desc = CFErrorCopyDescription(error);
-        talltime_log([NSString stringWithFormat:@"[TT][FONT] register note=%@",
-                      (__bridge NSString *)desc ?: @"(none)"]);
-        if (desc) CFRelease(desc);
-        CFRelease(error);
-    } else {
-        talltime_log(@"[TT][FONT] registered axs66.otf");
-    }
+    talltime_log([NSString stringWithFormat:@"[TT][FONT] registered %ld/%ld baked fonts dir=%@",
+                  (long)okCount, (long)kTallTimeSlotCount, dir]);
 }
 
 // ---------- 工具 ----------
@@ -146,77 +145,46 @@ static CGFloat talltime_currentScale(void) {
     return scale;
 }
 
-// stretchScale 1.0~2.0 -> HGHT 100~500
-static CGFloat talltime_targetHGHT(void) {
-    return 100.0 + (talltime_currentScale() - 1.0) * 400.0;
+// stretchScale 1.0~2.0 -> slot 0~16
+static NSInteger talltime_slotForScale(CGFloat scale) {
+    NSInteger slot = (NSInteger)lround((scale - 1.0) * (double)(kTallTimeSlotCount - 1));
+    if (slot < 0) slot = 0;
+    if (slot >= kTallTimeSlotCount) slot = kTallTimeSlotCount - 1;
+    return slot;
 }
 
-// UIFontDescriptorVariationAttribute 在部分 SDK 未以常量暴露，直接使用其字面量 key。
-static NSString *const kTallTimeVariationAttr = @"NSFontVariationAttribute";
-
-// 我们对 label 当前字体的名字做快照，避免重复日志
-static NSString *talltime_systemFontName = nil;
-
-// 关键：iOS 17 锁屏时间当前字体可能是 .SF Soft Time 等**静态字体，没有 HGHT 轴**，
-// 给它加轴无效（v0.0.2 实测 vars={} 且字体名不变）。必须真正替换成随包的可变字体
-// axs66.otf（SF Adaptive Soft Numeric，含 HGHT 轴），再设 HGHT。
-static UIFont *talltime_variableBaseFont(CGFloat size, NSString **usedName) {
-    NSArray *names = @[
-        @"SFAdaptiveSoftNumeric-hg100wd",
-        @"SF Adaptive Soft Numeric",
-        @".SF Adaptive Soft Numeric",
-        @"SFAdaptiveSoftNumeric"
-    ];
-    for (NSString *name in names) {
-        UIFont *f = [UIFont fontWithName:name size:size];
-        if (f) {
-            if (usedName) *usedName = name;
-            return f;
-        }
-    }
+// 按档位加载烘焙字体；size 沿用系统当前字号，字形高度随档位变化、宽度稳定。
+static UIFont *talltime_bakedFontForSlot(NSInteger slot, CGFloat size) {
+    if (slot < 0) slot = 0;
+    if (slot >= kTallTimeSlotCount) slot = kTallTimeSlotCount - 1;
+    NSString *name = [NSString stringWithFormat:@"TallTimeNum%ld", (long)slot];
+    UIFont *f = [UIFont fontWithName:name size:size];
+    if (f) return f;
+    // 兜底：从文件直接创建 descriptor（fontWithName 尚未索引到时）
+    NSString *dir = talltime_resourcePath(@"/Library/Application Support/TallTime");
+    NSString *path = [dir stringByAppendingPathComponent:[name stringByAppendingString:@".otf"]];
+    NSURL *url = [NSURL fileURLWithPath:path];
+    NSArray *descs = (__bridge_transfer NSArray *)CTFontManagerCreateFontDescriptorsFromURL((__bridge CFURLRef)url);
+    if (descs.count) return [UIFont fontWithDescriptor:descs[0] size:size];
     return nil;
 }
 
-static UIFont *talltime_fontBySettingHGHT(UIFont *base, CGFloat hght) {
+static UIFont *talltime_fontBySlot(UIFont *base, NSInteger slot) {
     if (!base) return nil;
     CGFloat size = base.pointSize;
-
-    if (!talltime_systemFontName) {
-        talltime_systemFontName = base.fontName ?: @"(nil)";
-    }
-
-    NSString *usedName = nil;
-    UIFont *variableBase = talltime_variableBaseFont(size, &usedName);
-    UIFont *source = variableBase ?: base;   // 找不到随包字体才退回原字体
-    UIFontDescriptor *desc = source.fontDescriptor;
-    if (!desc) return base;
-
-    NSDictionary *existing = [desc objectForKey:kTallTimeVariationAttr];
-    NSMutableDictionary *vars = existing ? [existing mutableCopy] : [NSMutableDictionary dictionary];
-    vars[@"HGHT"] = @(hght);
-    UIFontDescriptor *newDesc = [desc fontDescriptorByAddingAttributes:@{
-        kTallTimeVariationAttr: vars
-    }];
-    UIFont *result = [UIFont fontWithDescriptor:newDesc size:size] ?: source;
+    UIFont *baked = talltime_bakedFontForSlot(slot, size);
+    if (!baked) return base;
 
     if (!talltime_fontDiagnosed) {
         talltime_fontDiagnosed = YES;
-        // 构造 HGHT=100 对照字体，比较 ascender 判断 HGHT 轴是否真的生效
-        NSMutableDictionary *vars100 = [vars mutableCopy];
-        vars100[@"HGHT"] = @(100.0);
-        UIFontDescriptor *desc100 = [desc fontDescriptorByAddingAttributes:@{
-            kTallTimeVariationAttr: vars100
-        }];
-        UIFont *f100 = [UIFont fontWithDescriptor:desc100 size:size];
         talltime_log([NSString stringWithFormat:
-            @"[TT][FONTDBG] sys=%@ varbase=%@(%@) -> result=%@ | asc100=%.1f ascH=%.1f",
-            talltime_systemFontName, usedName ?: @"NONE", variableBase.fontName ?: @"(nil)",
-            result.fontName ?: @"(nil)", f100.ascender, result.ascender]);
+            @"[TT][BAKE] sys=%@ size=%.1f -> slot=%ld font=%@ size=%.1f",
+            base.fontName ?: @"(nil)", size, (long)slot, baked.fontName ?: @"(nil)", baked.pointSize]);
     }
-    return result;
+    return baked;
 }
 
-static NSAttributedString *talltime_attributedBySettingHGHT(NSAttributedString *attr, CGFloat hght, BOOL *changed) {
+static NSAttributedString *talltime_attributedBySlot(NSAttributedString *attr, NSInteger slot, BOOL *changed) {
     if (!attr || attr.length == 0) return attr;
     NSMutableAttributedString *m = [attr mutableCopy];
     __block BOOL did = NO;
@@ -224,7 +192,7 @@ static NSAttributedString *talltime_attributedBySettingHGHT(NSAttributedString *
                usingBlock:^(id value, NSRange range, BOOL *stop) {
         if (![value isKindOfClass:[UIFont class]]) return;
         UIFont *font = (UIFont *)value;
-        UIFont *newFont = talltime_fontBySettingHGHT(font, hght);
+        UIFont *newFont = talltime_fontBySlot(font, slot);
         if (newFont && ![newFont isEqual:font]) {
             [m addAttribute:NSFontAttributeName value:newFont range:range];
             did = YES;
@@ -234,15 +202,16 @@ static NSAttributedString *talltime_attributedBySettingHGHT(NSAttributedString *
     return did ? m : attr;
 }
 
-// 核心：把目标 label 的字体 HGHT 轴强制到设定值
-static void talltime_applyHGHTToLabel(UIView *label, NSString *where) {
+// 核心：把目标 label 的字体替换为当前档位的烘焙字体
+static void talltime_applyToLabel(UIView *label, NSString *where) {
     if (!label || talltime_applyDepth > 0) return;
     if (![[TallTimeConfig talltime_shared] talltime_isEnabled]) return;
     if (talltime_isEditingPoster(label)) return;
 
-    CGFloat hght = talltime_targetHGHT();
+    CGFloat scale = talltime_currentScale();
+    NSInteger slot = talltime_slotForScale(scale);
 
-    // 清掉 v0.0.1 遗留的 scaleY transform，避免与 HGHT 方案叠加
+    // 清掉 v0.0.1 遗留的 scaleY transform，避免与烘焙字体方案叠加
     NSValue *old = objc_getAssociatedObject(label, &kTallTimeOriginalTransformKey);
     if (!old && !CGAffineTransformIsIdentity(label.transform)) {
         label.transform = CGAffineTransformIdentity;
@@ -260,36 +229,36 @@ static void talltime_applyHGHTToLabel(UIView *label, NSString *where) {
         NSAttributedString *attr = l.attributedText;
         if (attr.length) {
             BOOL changed = NO;
-            NSAttributedString *newAttr = talltime_attributedBySettingHGHT(attr, hght, &changed);
+            NSAttributedString *newAttr = talltime_attributedBySlot(attr, slot, &changed);
             if (changed) {
                 l.attributedText = newAttr;
             } else if (l.font) {
-                UIFont *f = talltime_fontBySettingHGHT(l.font, hght);
+                UIFont *f = talltime_fontBySlot(l.font, slot);
                 if (f && ![f isEqual:l.font]) l.font = f;
             }
         } else if (l.font) {
-            UIFont *f = talltime_fontBySettingHGHT(l.font, hght);
+            UIFont *f = talltime_fontBySlot(l.font, slot);
             if (f && ![f isEqual:l.font]) l.font = f;
         }
     } else if ([label respondsToSelector:@selector(font)]) {
         @try {
             UIFont *base = [label valueForKey:@"font"];
-            UIFont *f = talltime_fontBySettingHGHT(base, hght);
+            UIFont *f = talltime_fontBySlot(base, slot);
             if (f && ![f isEqual:base]) [label setValue:f forKey:@"font"];
         } @catch (NSException *e) {}
     }
 
     talltime_applyDepth--;
 
-    // 字体 HGHT 变大后 glyph 可能超出 label bounds，允许溢出避免被裁剪
+    // 字形变高后可能超出 label bounds，允许溢出避免被裁剪
     label.clipsToBounds = NO;
     UIView *parent = label.superview;
     if (parent) parent.clipsToBounds = NO;
 
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     talltime_log([NSString stringWithFormat:
-        @"[TT][HGHT] label=%@ hght=%.0f scale=%.2f frame=%@ via=%@",
-        NSStringFromClass([label class]), hght, talltime_currentScale(),
+        @"[TT][SLOT] label=%@ slot=%ld scale=%.2f frame=%@ via=%@",
+        NSStringFromClass([label class]), (long)slot, scale,
         NSStringFromCGRect(label.frame), where]);
 }
 
@@ -299,7 +268,7 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
     UIView *label = talltime_findTextLabel(timeView, isProminent);
     if (!label) return;
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    talltime_applyHGHTToLabel(label, where);
+    talltime_applyToLabel(label, where);
 }
 
 %hook CSProminentTimeView
@@ -334,20 +303,20 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
 
 %end
 
-// iOS 17：系统锁屏动画会重新设置 attributedText/font，在这里强制覆盖 HGHT，
+// iOS 17：系统锁屏动画会重新设置 attributedText/font，在这里强制覆盖，
 // 让休眠/点亮时高度恒定，不被系统"等比例缩小"。
 %hook _UIAnimatingLabel
 
 - (void)setAttributedText:(NSAttributedString *)text {
     %orig;
     if (![objc_getAssociatedObject(self, &kTallTimeMarkedLabelKey) boolValue]) return;
-    talltime_applyHGHTToLabel((UIView *)self, @"AnimatingLabel.setAttributedText");
+    talltime_applyToLabel((UIView *)self, @"AnimatingLabel.setAttributedText");
 }
 
 - (void)setFont:(UIFont *)font {
     %orig;
     if (![objc_getAssociatedObject(self, &kTallTimeMarkedLabelKey) boolValue]) return;
-    talltime_applyHGHTToLabel((UIView *)self, @"AnimatingLabel.setFont");
+    talltime_applyToLabel((UIView *)self, @"AnimatingLabel.setFont");
 }
 
 %end
@@ -357,7 +326,7 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
 - (void)setFont:(UIFont *)font {
     %orig;
     if (![objc_getAssociatedObject(self, &kTallTimeMarkedLabelKey) boolValue]) return;
-    talltime_applyHGHTToLabel((UIView *)self, @"Legibility.setFont");
+    talltime_applyToLabel((UIView *)self, @"Legibility.setFont");
 }
 
 %end
@@ -365,12 +334,12 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
 %ctor {
     @autoreleasepool {
         [TallTimeConfig talltime_shared];
-        talltime_registerFont();
-        // 清掉 v0.0.1 残留的 transform，避免旧版本拉伸与新 HGHT 叠加
+        talltime_registerBakedFonts();
+        // 清掉 v0.0.1 残留的 transform，避免旧版本拉伸与烘焙字体叠加
         talltime_log([NSString stringWithFormat:
-            @"=== TallTime v%@ ctor pid=%d enabled=%d scale=%.2f hght=%.0f ===",
+            @"=== TallTime v%@ ctor pid=%d enabled=%d scale=%.2f slot=%ld ===",
             kTallTimeVersion, getpid(),
             [[TallTimeConfig talltime_shared] talltime_isEnabled],
-            talltime_currentScale(), talltime_targetHGHT()]);
+            talltime_currentScale(), (long)talltime_slotForScale(talltime_currentScale())]);
     }
 }

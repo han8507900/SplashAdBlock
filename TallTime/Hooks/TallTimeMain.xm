@@ -36,9 +36,10 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.10";
+static NSString *const kTallTimeVersion = @"0.0.11";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeRevealedKey = 9;   // kid0 已被我们显示出来（幂等标记）
+static const char kTallTimeAnimKey = 10;      // _UIAnimatingLabel 已标记（真正显示层）
 static const char kTallTimeOriginalSizeKey = 3;
 static const char kTallTimeOriginalOriginYKey = 4;
 static const NSInteger kTallTimeSlotCount = 17;        // 高度档 0..16 (scale 1..5)
@@ -51,6 +52,7 @@ static NSInteger talltime_applyDepth = 0;
 static BOOL talltime_fontDiagnosed = NO;
 static BOOL talltime_structureDumped = NO;
 static BOOL talltime_kidDumped = NO;
+static BOOL talltime_animDumped = NO;
 
 // ---------- 轻量日志（覆盖写单文件，SpringBoard 可写全局目录，失败回退自身沙盒） ----------
 static NSString *talltime_logPath(void) {
@@ -262,6 +264,67 @@ static UIFont *talltime_fontBySlot(UIFont *base, NSInteger slot, NSInteger wslot
             finalFont.fontName ?: @"(nil)"]);
     }
     return finalFont;
+}
+
+// ============================================================================
+// v0.0.11 关键突破 —— 屏幕真正显示锁屏时间的是 _UIAnimatingLabel（CSProminentTimeView），
+// 不是我们一直在改的 SBUILegibilityLabel（SBFLockScreenDateView）。
+// TallTime(10).log 铁证：宽度滑块 0.99->1.31->0.92 时 SBUILegibilityLabel 宽度
+// 357->468->298 跟着变，但 _UIAnimatingLabel 始终 261/236 纹丝不动 —— 用户看到的
+// 正是后者，所以前 10 版"无任何变化"。
+//
+// 为什么高度/粗度生效、宽度不生效：
+//   高度(HGHT 轴)、粗度(wght 轴)烘焙进了字形本身，UIKit 按 fontName 重建字体也保留；
+//   宽度用的是运行时 CoreText matrix，走 l.font = 属性时 UIKit 按 fontName 重建字体
+//   把 matrix 丢了。SBUILegibilityLabel 走 KVC 设 ivar 才保住矩阵（但它不显示）。
+//
+// 正解：宽度必须通过 attributedText 的 NSFontAttributeName 设置（CoreText 矩阵保留），
+// 同时把前景色 alpha 强制为 1、去阴影 —— 消除"半透明数字叠壁纸"造成的上下色差。
+// ============================================================================
+static void talltime_applyAnimatingLabel(UILabel *l, NSInteger slot, NSInteger wslot,
+                                         CGFloat targetSize, CGFloat charWidth) {
+    if (!l) return;
+    NSString *text = l.attributedText.length ? l.attributedText.string : l.text;
+    if (!text.length) return;
+
+    UIFont *base = nil;
+    if (l.attributedText.length) {
+        NSDictionary *attrs = [l.attributedText attributesAtIndex:0 effectiveRange:NULL];
+        id f = attrs[NSFontAttributeName];
+        if ([f isKindOfClass:[UIFont class]]) base = f;
+    }
+    if (!base) base = l.font;
+    UIFont *finalFont = talltime_fontBySlot(base, slot, wslot, targetSize, charWidth);
+    if (!finalFont) finalFont = base;
+
+    // 前景色：保留原色相（动态 labelColor 会在浅/深壁纸自适应），alpha 强制 1 消除透视。
+    UIColor *fg = l.textColor;
+    if (!fg && l.attributedText.length) {
+        id c = [l.attributedText attributesAtIndex:0 effectiveRange:NULL][NSForegroundColorAttributeName];
+        if ([c isKindOfClass:[UIColor class]]) fg = c;
+    }
+    if (!fg) fg = [UIColor whiteColor];
+    UIColor *opaqueFg = [fg colorWithAlphaComponent:1.0];
+
+    NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
+    attrs[NSFontAttributeName] = finalFont;
+    attrs[NSForegroundColorAttributeName] = opaqueFg;
+    NSAttributedString *newAttr = [[NSAttributedString alloc] initWithString:text attributes:attrs];
+
+    talltime_applyDepth++;
+    l.attributedText = newAttr;   // 走富文本，CoreText 矩阵保留；不碰 l.font
+    l.alpha = 1.0;
+    l.layer.opacity = 1.0;
+    talltime_applyDepth--;
+
+    if (!talltime_animDumped) {
+        talltime_animDumped = YES;
+        talltime_log([NSString stringWithFormat:
+            @"[TT][ANIM] font=%@ fg=%@ alpha=%.2f text=%@ bounds=%@ tx=%.2f",
+            finalFont.fontName ?: @"nil", fg ?: @"nil",
+            [opaqueFg isKindOfClass:[UIColor class]] ? CGColorGetAlpha(opaqueFg.CGColor) : -1,
+            text, NSStringFromCGRect(l.bounds), l.transform.a]);
+    }
 }
 
 static NSAttributedString *talltime_attributedBySlot(NSAttributedString *attr, NSInteger slot,
@@ -640,6 +703,15 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
 
     talltime_applyDepth--;
 
+    // v0.0.11：屏幕真正显示的时间层是 _UIAnimatingLabel。宽度矩阵必须走
+    // attributedText（UILabel 的 font 属性会按 fontName 重建字体、丢掉矩阵），
+    // 同时强制不透明前景色消除半透明叠壁纸的上下色差。
+    if ([NSStringFromClass([label class]) isEqualToString:@"_UIAnimatingLabel"] &&
+        [label isKindOfClass:[UILabel class]]) {
+        objc_setAssociatedObject(label, &kTallTimeAnimKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        talltime_applyAnimatingLabel((UILabel *)label, slot, wslot, targetSize, charWidth);
+    }
+
     // v0.0.9：统一整棵子视图树的字体（含 SBUILegibilityLabel 内部隐藏的 kid0 测量标签
     // 和 SBUILegibilityView 内的绘制层），消除因两层字体不一致导致的水平分界线。
     talltime_unifyChildFonts(label, slot, wslot, targetSize, charWidth, 0);
@@ -742,6 +814,14 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
     %orig;
     if (![objc_getAssociatedObject(self, &kTallTimeMarkedLabelKey) boolValue]) return;
     talltime_applyToLabel((UIView *)self, @"AnimatingLabel.setFont");
+}
+
+// v0.0.11：系统动画用 setText: 刷新时间（会清空 attributedText），拦截后立即重设。
+- (void)setText:(NSString *)text {
+    %orig;
+    if (![objc_getAssociatedObject(self, &kTallTimeMarkedLabelKey) boolValue]) return;
+    if (talltime_applyDepth > 0) return;
+    talltime_applyToLabel((UIView *)self, @"AnimatingLabel.setText");
 }
 
 %end

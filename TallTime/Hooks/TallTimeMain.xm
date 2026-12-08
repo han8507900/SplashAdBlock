@@ -36,7 +36,7 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.19";
+static NSString *const kTallTimeVersion = @"0.0.20";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeRevealedKey = 9;   // kid0 已被我们显示出来（幂等标记）
 static const char kTallTimeAnimKey = 10;      // _UIAnimatingLabel 已标记（真正显示层）
@@ -44,6 +44,7 @@ static const char kTallTimeLegKey = 11;       // v0.0.14：需要强制隐藏的
 static const char kTallTimeOriginalSizeKey = 3;
 static const char kTallTimeOriginalOriginYKey = 4;
 static const char kTallTimeLockedCenterXKey = 12;   // v0.0.17：锁定水平中心（与文字宽度无关）
+static const char kTallTimeOverlayKey = 13;         // v0.0.20：自绘实色文字层（叠在 _UIAnimatingLabel 上）
 static const NSInteger kTallTimeSlotCount = 17;        // 高度档 0..16 (scale 1..5)
 static const NSInteger kTallTimeWeightSlotCount = 5;   // 粗度档 0..4 (weight 1..5)
 // 字号放大倍率：撑大 label frame 突破系统 119pt 裁剪。字形宽度由 HGHT 轴决定
@@ -294,6 +295,98 @@ static UIFont *talltime_fontBySlot(UIFont *base, NSInteger slot, NSInteger wslot
 // 正解：宽度必须通过 attributedText 的 NSFontAttributeName 设置（CoreText 矩阵保留），
 // 同时把前景色 alpha 强制为 1、去阴影 —— 消除"半透明数字叠壁纸"造成的上下色差。
 // ============================================================================
+// ============================================================================
+// v0.0.20 自绘实色层（本轮真正的解法）
+// 用户连续三轮反馈"设了纯色还是分层"。TallTime(1).log 的 [TT][VIS] 给出了铁证：
+//   kid0 h=0 a=1.00 | leg h=1 a=0.00 img=nil | lbl SBUILegibilityLabel h=0 contents=nil
+// 我们控制的这条链（SBFLockScreenDateView 下的 SBUILegibilityLabel）状态全部正确，
+// 但画面毫无变化 —— 说明它【根本不是屏幕上可见的那条】。iOS 17 锁屏时间真正显示的
+// 是 CSProminentTimeView 里的 _UIAnimatingLabel（宽度滑块 tx=1.27 生效也证明了这点）。
+// 而 _UIAnimatingLabel 被系统做了"时间透视"合成：文字与背后壁纸做亮度/颜色混合，
+// 所以无论 textColor 设成什么实色，压到亮天空上就发灰、压到树上就变绿，接缝处就是
+// 用户看到的那条"分界线"。这一层改色改不动，只能自己画：
+// 在同一个父视图上叠一个普通 UILabel，字体/几何（bounds/center/transform）全部照抄，
+// 颜色用 alpha=1 的实色。自绘层不参与任何系统混合，一定是整片均匀实色。
+// ============================================================================
+static UILabel *talltime_syncOverlay(UILabel *anim, UIFont *font, UIColor *color) {
+    if (!anim || !font || !color) return nil;
+    UIView *host = anim.superview;
+    if (!host) return nil;
+
+    NSString *text = anim.attributedText.length ? anim.attributedText.string : anim.text;
+    if (!text.length) return nil;
+
+    UILabel *ov = objc_getAssociatedObject(anim, &kTallTimeOverlayKey);
+    if (!ov) {
+        ov = [[UILabel alloc] initWithFrame:anim.bounds];
+        ov.tag = 20251208;   // 唯一标记，便于清理视图重建后遗留的旧自绘层
+        ov.backgroundColor = [UIColor clearColor];
+        ov.userInteractionEnabled = NO;
+        ov.opaque = NO;
+        ov.clipsToBounds = NO;
+        ov.numberOfLines = 1;
+        ov.lineBreakMode = NSLineBreakByClipping;
+        objc_setAssociatedObject(anim, &kTallTimeOverlayKey, ov, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [host addSubview:ov];
+        talltime_log([NSString stringWithFormat:@"[TT][OVL] created host=%@ animBounds=%@",
+                      NSStringFromClass([host class]), NSStringFromCGRect(anim.bounds)]);
+    }
+
+    // 锁屏视图重建后旧 anim 已销毁，但它叠在 host 上的自绘层还在 —— 清掉，避免残影。
+    for (UIView *sib in host.subviews) {
+        if (sib != ov && sib.tag == 20251208) [sib removeFromSuperview];
+    }
+
+    // 文本属性：字体 + 实色，并沿用原 label 的段落/字距，保证排版与系统一致。
+    NSMutableDictionary *a = [NSMutableDictionary dictionary];
+    a[NSFontAttributeName] = font;
+    a[NSForegroundColorAttributeName] = color;
+    if (anim.attributedText.length) {
+        NSDictionary *src = [anim.attributedText attributesAtIndex:0 effectiveRange:NULL];
+        id para = src[NSParagraphStyleAttributeName];
+        if (para) a[NSParagraphStyleAttributeName] = para;
+        id kern = src[NSKernAttributeName];
+        if (kern) a[NSKernAttributeName] = kern;
+    }
+    NSString *cur = ov.attributedText.length ? ov.attributedText.string : nil;
+    if (![cur isEqualToString:text] || ![ov.attributedText isEqualToAttributedString:
+            [[NSAttributedString alloc] initWithString:text attributes:a]]) {
+        ov.attributedText = [[NSAttributedString alloc] initWithString:text attributes:a];
+    }
+    ov.textAlignment = anim.textAlignment;
+    ov.font = font;
+    ov.textColor = color;
+    ov.alpha = 1.0;
+    ov.layer.opacity = 1.0;
+    ov.layer.filters = nil;
+    ov.layer.compositingFilter = nil;
+
+    // 几何完全复制 anim：先复位 transform 用 bounds+center 落盘，最后再套同一 transform。
+    ov.transform = CGAffineTransformIdentity;
+    ov.bounds = anim.bounds;
+    ov.center = anim.center;
+    ov.transform = anim.transform;
+
+    ov.hidden = talltime_isEditingPoster(host);
+    [host bringSubviewToFront:ov];
+    return ov;
+}
+
+// 一次性 dump CSProminentTimeView 完整子树（此前从未 dump 过这条真正显示链）。
+static BOOL talltime_promDumped = NO;
+static void talltime_dumpProminentTree(UIView *view, NSInteger depth) {
+    if (!view || depth > 3) return;
+    NSMutableString *pad = [NSMutableString string];
+    for (NSInteger i = 0; i < depth; i++) [pad appendString:@"  "];
+    CALayer *ly = view.layer;
+    talltime_log([NSString stringWithFormat:
+        @"[TT][PROM]%@%@ h=%d a=%.2f op=%.2f flt=%@ comp=%@ cnt=%@ subs=%lu",
+        pad, NSStringFromClass([view class]), view.hidden, view.alpha, ly.opacity,
+        ly.filters ? @"YES" : @"nil", ly.compositingFilter ?: @"nil",
+        ly.contents ? @"YES" : @"nil", (unsigned long)view.subviews.count]);
+    for (UIView *kid in view.subviews) talltime_dumpProminentTree(kid, depth + 1);
+}
+
 static void talltime_applyAnimatingLabel(UILabel *l, NSInteger slot, NSInteger wslot,
                                          CGFloat targetSize, CGFloat charWidth) {
     if (!l) return;
@@ -326,6 +419,26 @@ static void talltime_applyAnimatingLabel(UILabel *l, NSInteger slot, NSInteger w
         talltime_applyDepth++;   // 防 setAttributedText: 回环触发 applyToLabel
         talltime_applySolidColor(l, solid);
         talltime_applyDepth--;
+    }
+
+    // v0.0.20：清掉这条链上可能残留的合成滤镜（顺手），主力是下面的自绘实色层。
+    @try {
+        l.layer.filters = nil;
+        l.layer.backgroundFilters = nil;
+        l.layer.compositingFilter = nil;
+        l.layer.opacity = 1.0;
+    } @catch (NSException *e) {}
+
+    // v0.0.20：自绘实色层。系统对 _UIAnimatingLabel 做"时间透视"合成（与背后壁纸混色），
+    // 改 textColor 改不动；这里叠一个普通 UILabel，用同一字体同一几何画实色，盖在它上面。
+    if (solid) {
+        UIFont *ovFont = nil;
+        if (l.attributedText.length) {
+            id f = [l.attributedText attributesAtIndex:0 effectiveRange:NULL][NSFontAttributeName];
+            if ([f isKindOfClass:[UIFont class]]) ovFont = f;
+        }
+        if (!ovFont) ovFont = l.font;
+        talltime_syncOverlay(l, ovFont, solid);
     }
 
     // v0.0.16 宽度 transform 统一在 applyToLabel 几何算完后设置（见函数末尾），
@@ -960,6 +1073,12 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
 
 static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString *where) {
     if (!timeView) return;
+    // v0.0.20：第一次拿到真正显示链 CSProminentTimeView 时，把它完整子树打一次，
+    // 便于下一版确认透视合成到底挂在哪一层（此前从未 dump 过这条链）。
+    if (isProminent && !talltime_promDumped) {
+        talltime_promDumped = YES;
+        talltime_dumpProminentTree(timeView, 0);
+    }
     UIView *label = talltime_findTextLabel(timeView, isProminent);
     if (!label) return;
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);

@@ -458,7 +458,7 @@ static void talltime_dumpLegibilityView(UIView *view) {
                 }
             } else if (type && (type[0] == 'd' || type[0] == 'f')) {
                 // 基本数值 ivar：用 offset + memcpy 读取，避免 object_getIvar 误用。
-                void *base = (__bridge void *)view;
+                char *base = (char *)(__bridge void *)view;
                 double d = 0.0;
                 memcpy(&d, base + ivar_getOffset(ivars[i]), sizeof(double));
                 valDesc = [NSString stringWithFormat:@"%.3f", d];

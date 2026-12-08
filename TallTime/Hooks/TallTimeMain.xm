@@ -28,7 +28,7 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.7";
+static NSString *const kTallTimeVersion = @"0.0.8";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeOriginalSizeKey = 3;
 static const char kTallTimeOriginalOriginYKey = 4;
@@ -217,23 +217,46 @@ static UIFont *talltime_bakedFontForSlot(NSInteger slot, NSInteger wslot, CGFloa
     return nil;
 }
 
-static UIFont *talltime_fontBySlot(UIFont *base, NSInteger slot, NSInteger wslot, CGFloat targetSize) {
+// 横向拉伸字体：用 CoreText matrix 直接把字形在 X 方向缩放，宽度进入字形本身。
+// 这样锁屏系统动画（_UIAnimatingLabel 的 presentation layer）无论怎么重置
+// view.transform 都覆盖不了宽度——v0.0.7 用 UIView.transform 做宽度，数值写对了
+// 但渲染被动画覆盖，视觉无效。改用字体矩阵是字形级，动画无能为力。
+static UIFont *talltime_horizontallyScaledFont(UIFont *font, CGFloat scaleX) {
+    if (!font) return nil;
+    if (fabs(scaleX - 1.0) < 0.01) return font;
+    CGFontRef cg = CTFontCopyGraphicsFont((__bridge CTFontRef)font, NULL);
+    if (!cg) return font;
+    CGAffineTransform m = CGAffineTransformMakeScale(scaleX, 1.0);
+    CTFontRef ct = CTFontCreateWithGraphicsFont(cg, font.pointSize, &m, NULL);
+    CGFontRelease(cg);
+    if (!ct) return font;
+    UIFont *scaled = (__bridge_transfer UIFont *)ct;
+    return scaled ?: font;
+}
+
+static UIFont *talltime_fontBySlot(UIFont *base, NSInteger slot, NSInteger wslot,
+                                   CGFloat targetSize, CGFloat charWidth) {
     if (!base) return nil;
     UIFont *baked = talltime_bakedFontForSlot(slot, wslot, targetSize);
     if (!baked) return base;
 
+    // 宽度用字形矩阵烘焙进字体（而不是 view.transform），动画覆盖不了。
+    UIFont *finalFont = talltime_horizontallyScaledFont(baked, charWidth);
+
     if (!talltime_fontDiagnosed) {
         talltime_fontDiagnosed = YES;
         talltime_log([NSString stringWithFormat:
-            @"[TT][BAKE] sys=%@ baseSize=%.1f -> slot=%ld wslot=%ld font=%@ size=%.1f (target=%.1f)",
+            @"[TT][BAKE] sys=%@ baseSize=%.1f -> slot=%ld wslot=%ld font=%@ size=%.1f (target=%.1f) width=%.2f final=%@",
             base.fontName ?: @"(nil)", base.pointSize, (long)slot, (long)wslot,
-            baked.fontName ?: @"(nil)", baked.pointSize, targetSize]);
+            baked.fontName ?: @"(nil)", baked.pointSize, targetSize, charWidth,
+            finalFont.fontName ?: @"(nil)"]);
     }
-    return baked;
+    return finalFont;
 }
 
 static NSAttributedString *talltime_attributedBySlot(NSAttributedString *attr, NSInteger slot,
-                                                     NSInteger wslot, CGFloat targetSize, BOOL *changed) {
+                                                     NSInteger wslot, CGFloat targetSize,
+                                                     CGFloat charWidth, BOOL *changed) {
     if (!attr || attr.length == 0) return attr;
     NSMutableAttributedString *m = [attr mutableCopy];
     __block BOOL did = NO;
@@ -241,7 +264,7 @@ static NSAttributedString *talltime_attributedBySlot(NSAttributedString *attr, N
                usingBlock:^(id value, NSRange range, BOOL *stop) {
         if (![value isKindOfClass:[UIFont class]]) return;
         UIFont *font = (UIFont *)value;
-        UIFont *newFont = talltime_fontBySlot(font, slot, wslot, targetSize);
+        UIFont *newFont = talltime_fontBySlot(font, slot, wslot, targetSize, charWidth);
         if (newFont && ![newFont isEqual:font]) {
             [m addAttribute:NSFontAttributeName value:newFont range:range];
             did = YES;
@@ -257,21 +280,42 @@ static void talltime_dumpStructure(UIView *label) {
     if (talltime_structureDumped) return;
     talltime_structureDumped = YES;
 
-    // 1) attributedText 各 run 的颜色/阴影/字体分段
+    // 1) attributedText 各 run 的颜色/阴影/字体分段（用 KVC 兼容 SBUILegibilityLabel 等非 UILabel 类）
+    NSAttributedString *attr = nil;
     if ([label isKindOfClass:[UILabel class]]) {
-        NSAttributedString *attr = ((UILabel *)label).attributedText;
-        talltime_log([NSString stringWithFormat:@"[TT][DUMP1] class=%@ attrLen=%lu",
-                      NSStringFromClass([label class]), (unsigned long)attr.length]);
-        [attr enumerateAttributesInRange:NSMakeRange(0, attr.length) options:0
-                              usingBlock:^(NSDictionary *attrs, NSRange range, BOOL *stop) {
-            id fg = attrs[NSForegroundColorAttributeName];
-            id sh = attrs[NSShadowAttributeName];
-            UIFont *fn = attrs[NSFontAttributeName];
-            talltime_log([NSString stringWithFormat:
-                @"[TT][DUMP1] run{%lu,%lu} fg=%@ shadow=%@ font=%@",
-                (unsigned long)range.location, (unsigned long)range.length,
-                fg ?: @"nil", sh ?: @"nil", fn.fontName ?: @"nil"]);
-        }];
+        attr = ((UILabel *)label).attributedText;
+    } else if ([label respondsToSelector:@selector(attributedText)]) {
+        @try { attr = [label valueForKey:@"attributedText"]; } @catch (NSException *e) {}
+    }
+    talltime_log([NSString stringWithFormat:@"[TT][DUMP1] class=%@ attrLen=%lu",
+                  NSStringFromClass([label class]), (unsigned long)attr.length]);
+    [attr enumerateAttributesInRange:NSMakeRange(0, attr.length) options:0
+                          usingBlock:^(NSDictionary *attrs, NSRange range, BOOL *stop) {
+        id fg = attrs[NSForegroundColorAttributeName];
+        id sh = attrs[NSShadowAttributeName];
+        UIFont *fn = attrs[NSFontAttributeName];
+        talltime_log([NSString stringWithFormat:
+            @"[TT][DUMP1] run{%lu,%lu} fg=%@ shadow=%@ font=%@",
+            (unsigned long)range.location, (unsigned long)range.length,
+            fg ?: @"nil", sh ?: @"nil", fn.fontName ?: @"nil"]);
+    }];
+
+    // 4) label 自身 subviews（SBUILegibilityLabel 内部常有前景/阴影两层 label）
+    NSArray *kids = label.subviews;
+    talltime_log([NSString stringWithFormat:@"[TT][DUMP4] subviews=%lu", (unsigned long)kids.count]);
+    for (NSUInteger i = 0; i < kids.count && i < 10; i++) {
+        UIView *kid = kids[i];
+        NSString *kfont = @"-";
+        if ([kid respondsToSelector:@selector(font)]) {
+            @try { UIFont *f = [kid valueForKey:@"font"]; kfont = f.fontName ?: @"nilFont"; } @catch (NSException *e) {}
+        }
+        NSInteger kAttrLen = -1;
+        if ([kid respondsToSelector:@selector(attributedText)]) {
+            @try { NSAttributedString *ka = [kid valueForKey:@"attributedText"]; kAttrLen = (NSInteger)ka.length; } @catch (NSException *e) {}
+        }
+        talltime_log([NSString stringWithFormat:@"[TT][DUMP4] kid%lu=%@ frame=%@ font=%@ attrLen=%ld hidden=%d alpha=%.2f",
+                      (unsigned long)i, NSStringFromClass([kid class]), NSStringFromCGRect(kid.frame),
+                      kfont, (long)kAttrLen, kid.hidden, kid.alpha]);
     }
 
     // 2) layer.mask / sublayers / contents
@@ -341,13 +385,14 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     }
     CGFloat targetSize = systemSize * kTallTimeFontScale;
 
-    // 每轮先把 transform 复位为 identity。
-    // 关键：后续所有 frame/bounds 操作必须在 identity 下完成，否则 UIKit 会把
-    // frame 当作"transform 后的外接矩形"反推 bounds，导致宽度被稀释、高度被拉低
-    // （v0.0.6 宽度滑块的 bug 根因）。复位后本轮末尾再一次性写入目标 transform。
+    // v0.0.8：宽度已从 view.transform 改为字形矩阵（见 talltime_fontBySlot）。
+    // transform 必须保持 identity —— 否则 UIKit 会把 frame 当外接矩形反推 bounds，
+    // 而且锁屏动画会用 presentation layer 覆盖 transform，视觉宽度根本不生效。
     if (!CGAffineTransformIsIdentity(label.transform)) {
         label.transform = CGAffineTransformIdentity;
     }
+
+    CGFloat charWidth = talltime_currentCharWidth();
 
     talltime_applyDepth++;
 
@@ -356,21 +401,21 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
         NSAttributedString *attr = l.attributedText;
         if (attr.length) {
             BOOL changed = NO;
-            NSAttributedString *newAttr = talltime_attributedBySlot(attr, slot, wslot, targetSize, &changed);
+            NSAttributedString *newAttr = talltime_attributedBySlot(attr, slot, wslot, targetSize, charWidth, &changed);
             if (changed) {
                 l.attributedText = newAttr;
             } else if (l.font) {
-                UIFont *f = talltime_fontBySlot(l.font, slot, wslot, targetSize);
+                UIFont *f = talltime_fontBySlot(l.font, slot, wslot, targetSize, charWidth);
                 if (f && ![f isEqual:l.font]) l.font = f;
             }
         } else if (l.font) {
-            UIFont *f = talltime_fontBySlot(l.font, slot, wslot, targetSize);
+            UIFont *f = talltime_fontBySlot(l.font, slot, wslot, targetSize, charWidth);
             if (f && ![f isEqual:l.font]) l.font = f;
         }
     } else if ([label respondsToSelector:@selector(font)]) {
         @try {
             UIFont *base = [label valueForKey:@"font"];
-            UIFont *f = talltime_fontBySlot(base, slot, wslot, targetSize);
+            UIFont *f = talltime_fontBySlot(base, slot, wslot, targetSize, charWidth);
             if (f && ![f isEqual:base]) [label setValue:f forKey:@"font"];
         } @catch (NSException *e) {}
     }
@@ -406,12 +451,9 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     nf.origin.y = baseY + topOffset;
     label.frame = nf;
 
-    // 宽度：transform.scaleX 放到最后一步，设完绝不再读写 frame。
-    // v0.0.6 bug：先设 scaleX 再读写 frame.origin.y —— transform 非 identity 时
-    // UIKit 把 frame 当外接矩形，写回被反推成 bounds，scaleX 被稀释(宽度没变)、
-    // 高度被拉低。现在 scaleX 是最后一步，宽度/高度都稳定。
-    CGFloat charWidth = talltime_currentCharWidth();
-    label.transform = CGAffineTransformMakeScale(charWidth, 1.0);
+    // v0.0.8：宽度已烘进字形，这里 transform 保持 identity，绝不再写 scaleX。
+    // 锁屏动画（_UIAnimatingLabel / SBUILegibilityLabel 的 presentation layer）会
+    // 在渲染帧覆盖 view.transform，所以任何 view 级 transform 都不可靠。
 
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     talltime_log([NSString stringWithFormat:

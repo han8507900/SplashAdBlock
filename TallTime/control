@@ -1,6 +1,6 @@
 Package: com.hzy.talltime
 Name: 锁屏时间纵向拉高
-Version: 5.2.6
+Version: 5.2.7
 Architecture: iphoneos-arm
 Description: 锁屏时间纵向拉高
 Maintainer: hzy

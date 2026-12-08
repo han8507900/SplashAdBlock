@@ -36,10 +36,11 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.13";
+static NSString *const kTallTimeVersion = @"0.0.14";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeRevealedKey = 9;   // kid0 已被我们显示出来（幂等标记）
 static const char kTallTimeAnimKey = 10;      // _UIAnimatingLabel 已标记（真正显示层）
+static const char kTallTimeLegKey = 11;       // v0.0.14：需要强制隐藏的 SBUILegibilityView
 static const char kTallTimeOriginalSizeKey = 3;
 static const char kTallTimeOriginalOriginYKey = 4;
 static const NSInteger kTallTimeSlotCount = 17;        // 高度档 0..16 (scale 1..5)
@@ -233,31 +234,17 @@ static UIFont *talltime_bakedFontForSlot(NSInteger slot, NSInteger wslot, CGFloa
     return nil;
 }
 
-// 横向拉伸字体：用 CoreText matrix 直接把字形在 X 方向缩放，宽度进入字形本身。
-// 这样锁屏系统动画（_UIAnimatingLabel 的 presentation layer）无论怎么重置
-// view.transform 都覆盖不了宽度——v0.0.7 用 UIView.transform 做宽度，数值写对了
-// 但渲染被动画覆盖，视觉无效。改用字体矩阵是字形级，动画无能为力。
-static UIFont *talltime_horizontallyScaledFont(UIFont *font, CGFloat scaleX) {
-    if (!font) return nil;
-    if (fabs(scaleX - 1.0) < 0.01) return font;
-    CGFontRef cg = CTFontCopyGraphicsFont((__bridge CTFontRef)font, NULL);
-    if (!cg) return font;
-    CGAffineTransform m = CGAffineTransformMakeScale(scaleX, 1.0);
-    CTFontRef ct = CTFontCreateWithGraphicsFont(cg, font.pointSize, &m, NULL);
-    CGFontRelease(cg);
-    if (!ct) return font;
-    UIFont *scaled = (__bridge_transfer UIFont *)ct;
-    return scaled ?: font;
-}
-
 static UIFont *talltime_fontBySlot(UIFont *base, NSInteger slot, NSInteger wslot,
                                    CGFloat targetSize, CGFloat charWidth) {
     if (!base) return nil;
     UIFont *baked = talltime_bakedFontForSlot(slot, wslot, targetSize);
     if (!baked) return base;
 
-    // 宽度用字形矩阵烘焙进字体（而不是 view.transform），动画覆盖不了。
-    UIFont *finalFont = talltime_horizontallyScaledFont(baked, charWidth);
+    // v0.0.14：宽度不再烘进字体矩阵。CoreText 的非均匀 scale 矩阵会连带改变
+    // ascent/descent/leading，字形在 frame 内上下撑移 → 视觉上"调宽度时高度变化"。
+    // 字体只负责高度(HGHT)和粗度(wght)；宽度改由 kid0 的 view.transform.scaleX 承担
+    // （kid0 是普通 UILabel、不是动画 label，transform 不会被 presentation layer 覆盖）。
+    UIFont *finalFont = baked;
 
     if (!talltime_fontDiagnosed) {
         talltime_fontDiagnosed = YES;
@@ -600,6 +587,22 @@ static NSAttributedString *talltime_opaqueAttributed(NSAttributedString *attr) {
     return did ? m : attr;
 }
 
+// v0.0.14 变灰根治：SBUILegibilityView 的 colorFilter 按壁纸明暗给文字分段着色
+// （LEG 日志证实 _usesColorFilters / drawingColor / _updateFilters）。即使把它
+// hidden，layer 上残留的 filters/compositingFilter 仍会让叠在浅色帽子上的字变灰。
+// 递归清掉整棵子树 CALayer 的滤镜，并把 UIView 的 layer 设为不透明。
+static void talltime_clearFilters(UIView *view, NSInteger depth) {
+    if (!view || depth > 5) return;
+    @try {
+        CALayer *ly = view.layer;
+        ly.filters = nil;
+        ly.compositingFilter = nil;
+        ly.backgroundFilters = nil;
+        ly.opacity = 1.0;
+    } @catch (NSException *e) {}
+    for (UIView *kid in view.subviews) talltime_clearFilters(kid, depth + 1);
+}
+
 // 釜底抽薪：把自绘的 SBUILegibilityView 藏掉，改为显示持有真实文字的 kid0
 // （普通 UILabel，字体已被 v0.0.9 换成烘焙字体），用单层不透明文字绘制，
 // 彻底绕开易读性双层着色体系——这是分界线唯一根治方式。
@@ -647,8 +650,13 @@ static void talltime_flattenLegibility(UIView *label) {
     // v0.0.13：frame 同步移到 applyToLabel 撑高之后再统一做（见下方
     // talltime_syncRevealFrame），避免这里拿到系统未撑高的旧 bounds(442) 导致
     // 高度在 442↔449 之间跳动。这里只负责藏/显 + 幂等标记 + log。
+    // v0.0.14：每帧强制 legView.hidden=YES（系统 layout 会重置），并清滤镜。
     if (legView && textSource) {
-        legView.hidden = YES;
+        // 清掉整棵子树的 colorFilter/compositingFilter —— 变灰的真正来源
+        talltime_clearFilters(label, 0);
+        // 打标记，setHidden: hook 会强制此层永远 hidden（对抗系统任意时机重置）
+        objc_setAssociatedObject(legView, &kTallTimeLegKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (!legView.hidden) legView.hidden = YES;
         if (textSource.hidden || !textSource.alpha) {
             textSource.hidden = NO;
             textSource.alpha = 1.0;
@@ -673,11 +681,19 @@ static void talltime_flattenLegibility(UIView *label) {
 // 文字源 frame 统一同步到 label 的最终 bounds。之前同步发生在撑高之前，
 // 拿到系统未撑高的 442pt vs 撑高后的 449pt，导致 srcFrame 高度在两者间跳动，
 // 视觉上"调宽度/每次点亮高度都在变"。现在每轮都用最终高度，恒定。
-static void talltime_syncRevealFrame(UIView *label) {
+static void talltime_syncRevealFrame(UIView *label, CGFloat charWidth) {
     for (UIView *kid in label.subviews) {
         if (![objc_getAssociatedObject(kid, &kTallTimeRevealedKey) boolValue]) continue;
-        CGRect desired = label.bounds;
-        if (!CGRectEqualToRect(kid.frame, desired)) kid.frame = desired;
+        // v0.0.14：用 bounds+center 定位（不受 transform 反推影响）。
+        // 先把 transform 复位 Identity，设好几何，最后再写 scaleX —— 之后本轮
+        // 不再读写 kid.frame，避免 UIKit 把 frame 当外接矩形反推 bounds。
+        kid.transform = CGAffineTransformIdentity;
+        CGSize s = label.bounds.size;
+        kid.bounds = CGRectMake(0, 0, s.width, s.height);
+        kid.center = CGPointMake(s.width / 2.0, s.height / 2.0);
+        if (fabs(charWidth - 1.0) > 0.001) {
+            kid.transform = CGAffineTransformMakeScale(charWidth, 1.0);
+        }
     }
 }
 
@@ -789,8 +805,9 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
             label.frame = f;
         }
     }
-    // v0.0.13：撑高完成后，用最终 bounds 同步 kid0 文字源 frame，消除 442↔449 跳动。
-    talltime_syncRevealFrame(label);
+    // v0.0.14：撑高完成后同步 kid0 几何 + 应用宽度 scaleX（transform 只缩放 X，
+    // 不碰 Y → 高度恒定；字体已不再含宽度矩阵 → 不再牵连 ascent/descent）。
+    talltime_syncRevealFrame(label, charWidth);
     label.clipsToBounds = NO;
     UIView *parent = label.superview;
     if (parent) parent.clipsToBounds = NO;
@@ -887,6 +904,21 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
     %orig;
     if (![objc_getAssociatedObject(self, &kTallTimeMarkedLabelKey) boolValue]) return;
     talltime_applyToLabel((UIView *)self, @"Legibility.setFont");
+}
+
+%end
+
+// v0.0.14 变灰根治：系统会在 layout/动画任意时机把自绘 legibility 层设回
+// hidden=NO，它带着按壁纸明暗着色的 colorFilter，叠在浅色帽子上就把字染灰。
+// 对我们标记过的实例强制 setHidden:YES，让它彻底不参与合成。
+%hook SBUILegibilityView
+
+- (void)setHidden:(BOOL)hidden {
+    if ([objc_getAssociatedObject(self, &kTallTimeLegKey) boolValue]) {
+        %orig(YES);
+        return;
+    }
+    %orig(hidden);
 }
 
 %end

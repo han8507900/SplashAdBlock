@@ -36,7 +36,7 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.12";
+static NSString *const kTallTimeVersion = @"0.0.13";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeRevealedKey = 9;   // kid0 已被我们显示出来（幂等标记）
 static const char kTallTimeAnimKey = 10;      // _UIAnimatingLabel 已标记（真正显示层）
@@ -71,6 +71,9 @@ static NSString *talltime_logPath(void) {
     });
     return path;
 }
+
+// v0.0.13 前置声明：动态色 resolve 成静态不透明色（定义在下方，多个函数调用）。
+static UIColor *talltime_staticOpaqueColor(UIColor *color);
 
 static NSInteger talltime_logLines = 0;
 static void talltime_log(NSString *msg) {
@@ -305,7 +308,7 @@ static void talltime_applyAnimatingLabel(UILabel *l, NSInteger slot, NSInteger w
         if ([c isKindOfClass:[UIColor class]]) fg = c;
     }
     if (!fg) fg = [UIColor whiteColor];
-    UIColor *opaqueFg = [fg colorWithAlphaComponent:1.0];
+    UIColor *opaqueFg = talltime_staticOpaqueColor(fg);
 
     NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
     attrs[NSFontAttributeName] = finalFont;
@@ -543,7 +546,44 @@ static void talltime_dumpLegibilityView(UIView *view) {
     talltime_log([NSString stringWithFormat:@"[TT][LEG] methods=%@", names]);
 }
 
-// 把 attributedString 里所有文字颜色的 alpha 强制为 1，并移除文字级阴影。
+// ============================================================================
+// v0.0.13 变灰根治：
+// TallTime(12).log REVEAL 行铁证：
+//   srcColor=<UIDynamicModifiedColor alpha=1 baseColor=UIDynamicCatalogSystemColor
+//             name=labelColor>
+// 这是 iOS 动态系统色 labelColor：它的 RGB 会随「文字背后的局部壁纸明暗」、
+// 由 legibility 引擎实时切换（深林背景偏亮、浅色帽子背景转灰），且
+// colorWithAlphaComponent:1.0 对它【无效】——返回的仍是动态色包装，绘制时
+// 照样按背景 resolve，所以 v0.0.10~v0.0.12 强制不透明后数字压到帽子上仍变灰。
+//
+// 正解：先把动态色按当前 trait resolve 成静态色，再从 CGColor 重建纯静态
+// UIColor（彻底剥离 UIDynamicModifiedColor 的动态解析能力），alpha 锁 1。
+// 这样颜色恒定，不再随壁纸明暗变灰。
+// ============================================================================
+static UIColor *talltime_staticOpaqueColor(UIColor *color) {
+    if (!color) return [UIColor whiteColor];
+    UIColor *resolved = color;
+    if ([color respondsToSelector:@selector(resolvedColorWithTraitCollection:)]) {
+        @try {
+            UITraitCollection *tc = [UITraitCollection currentTraitCollection];
+            UIColor *r = [color resolvedColorWithTraitCollection:tc];
+            if (r) resolved = r;
+        } @catch (NSException *e) {}
+    }
+    CGColorRef cg = resolved.CGColor;
+    UIColor *plain = [UIColor colorWithCGColor:cg];
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if ([plain getRed:&r green:&g blue:&b alpha:&a]) {
+        return [UIColor colorWithRed:r green:g blue:b alpha:1.0];
+    }
+    CGFloat w = 0;
+    if ([plain getWhite:&w alpha:&a]) {
+        return [UIColor colorWithWhite:w alpha:1.0];
+    }
+    return [plain colorWithAlphaComponent:1.0];
+}
+
+// 把 attributedString 里所有文字颜色强制为静态不透明色，并移除文字级阴影。
 static NSAttributedString *talltime_opaqueAttributed(NSAttributedString *attr) {
     if (!attr || attr.length == 0) return attr;
     NSMutableAttributedString *m = [attr mutableCopy];
@@ -551,7 +591,7 @@ static NSAttributedString *talltime_opaqueAttributed(NSAttributedString *attr) {
     [m enumerateAttribute:NSForegroundColorAttributeName inRange:NSMakeRange(0, m.length) options:0
                usingBlock:^(id value, NSRange range, BOOL *stop) {
         if ([value isKindOfClass:[UIColor class]]) {
-            UIColor *opaque = [value colorWithAlphaComponent:1.0];
+            UIColor *opaque = talltime_staticOpaqueColor(value);
             [m addAttribute:NSForegroundColorAttributeName value:opaque range:range];
             did = YES;
         }
@@ -590,33 +630,33 @@ static void talltime_flattenLegibility(UIView *label) {
         @try {
             id v = [label valueForKey:key];
             if ([v isKindOfClass:[UIColor class]]) {
-                [label setValue:[v colorWithAlphaComponent:1.0] forKey:key];
+                [label setValue:talltime_staticOpaqueColor(v) forKey:key];
             }
         } @catch (NSException *e) {}
     }
 
-    // ②③ 文字源强制不透明、去阴影
+    // ②③ 文字源强制静态不透明、去阴影（v0.0.13：动态 labelColor 会随壁纸变灰，
+    //     colorWithAlphaComponent:1 无效，必须 resolve 后重建纯静态色）。
     if (textSource) {
         NSAttributedString *op = talltime_opaqueAttributed(textSource.attributedText);
         if (op != textSource.attributedText) textSource.attributedText = op;
-        if (textSource.textColor) textSource.textColor = [textSource.textColor colorWithAlphaComponent:1.0];
+        if (textSource.textColor) textSource.textColor = talltime_staticOpaqueColor(textSource.textColor);
     }
 
     // ④ 藏自绘层 + 显示文字源（只在同时找到两层时）
+    // v0.0.13：frame 同步移到 applyToLabel 撑高之后再统一做（见下方
+    // talltime_syncRevealFrame），避免这里拿到系统未撑高的旧 bounds(442) 导致
+    // 高度在 442↔449 之间跳动。这里只负责藏/显 + 幂等标记 + log。
     if (legView && textSource) {
         legView.hidden = YES;
         if (textSource.hidden || !textSource.alpha) {
             textSource.hidden = NO;
             textSource.alpha = 1.0;
         }
-        // 文字源撑满外层 bounds：每轮同步，始终跟随 label 的最新尺寸。
-        // 用幂等标记避免重复 log，但 frame 每轮都对齐（外层 frame 会被本函数后续撑高）。
         BOOL firstReveal = ![objc_getAssociatedObject(textSource, &kTallTimeRevealedKey) boolValue];
         if (firstReveal) {
             objc_setAssociatedObject(textSource, &kTallTimeRevealedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
-        CGRect desired = label.bounds;
-        if (!CGRectEqualToRect(textSource.frame, desired)) textSource.frame = desired;
         textSource.clipsToBounds = NO;
         talltime_log([NSString stringWithFormat:
             @"[TT][REVEAL] legHidden=%d srcClass=%@ srcHidden=%d srcFrame=%@ srcColor=%@ attrLen=%lu",
@@ -627,6 +667,18 @@ static void talltime_flattenLegibility(UIView *label) {
 
     // ⑤ 一次性 dump 自绘层结构，便于下版若仍有残留时精准 hook
     if (legView) talltime_dumpLegibilityView(legView);
+}
+
+// v0.0.13 高度稳定：在 applyToLabel 撑高 frame 之后调用，把被 reveal 的 kid0
+// 文字源 frame 统一同步到 label 的最终 bounds。之前同步发生在撑高之前，
+// 拿到系统未撑高的 442pt vs 撑高后的 449pt，导致 srcFrame 高度在两者间跳动，
+// 视觉上"调宽度/每次点亮高度都在变"。现在每轮都用最终高度，恒定。
+static void talltime_syncRevealFrame(UIView *label) {
+    for (UIView *kid in label.subviews) {
+        if (![objc_getAssociatedObject(kid, &kTallTimeRevealedKey) boolValue]) continue;
+        CGRect desired = label.bounds;
+        if (!CGRectEqualToRect(kid.frame, desired)) kid.frame = desired;
+    }
 }
 
 // 核心：把目标 label 的字体替换为当前高度/粗度档位的烘焙字体
@@ -737,6 +789,8 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
             label.frame = f;
         }
     }
+    // v0.0.13：撑高完成后，用最终 bounds 同步 kid0 文字源 frame，消除 442↔449 跳动。
+    talltime_syncRevealFrame(label);
     label.clipsToBounds = NO;
     UIView *parent = label.superview;
     if (parent) parent.clipsToBounds = NO;

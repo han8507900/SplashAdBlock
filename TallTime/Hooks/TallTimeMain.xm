@@ -29,7 +29,6 @@
 // ============================================================================
 
 static NSString *const kTallTimeVersion = @"0.0.7";
-static const char kTallTimeOriginalTransformKey = 1;
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeOriginalSizeKey = 3;
 static const char kTallTimeOriginalOriginYKey = 4;

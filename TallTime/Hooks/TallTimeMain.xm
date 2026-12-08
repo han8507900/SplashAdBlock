@@ -36,14 +36,14 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.16";
+static NSString *const kTallTimeVersion = @"0.0.17";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeRevealedKey = 9;   // kid0 已被我们显示出来（幂等标记）
 static const char kTallTimeAnimKey = 10;      // _UIAnimatingLabel 已标记（真正显示层）
 static const char kTallTimeLegKey = 11;       // v0.0.14：需要强制隐藏的 SBUILegibilityView
 static const char kTallTimeOriginalSizeKey = 3;
 static const char kTallTimeOriginalOriginYKey = 4;
-static const char kTallTimeOriginalOriginXKey = 5;   // v0.0.16：锁定原始 x，杜绝居中偏移
+static const char kTallTimeLockedCenterXKey = 12;   // v0.0.17：锁定水平中心（与文字宽度无关）
 static const NSInteger kTallTimeSlotCount = 17;        // 高度档 0..16 (scale 1..5)
 static const NSInteger kTallTimeWeightSlotCount = 5;   // 粗度档 0..4 (weight 1..5)
 // 字号放大倍率：撑大 label frame 突破系统 119pt 裁剪。字形宽度由 HGHT 轴决定
@@ -643,7 +643,9 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
         objc_setAssociatedObject(label, &kTallTimeOriginalSizeKey, @(systemSize), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(label, &kTallTimeOriginalOriginYKey, @(label.frame.origin.y),
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(label, &kTallTimeOriginalOriginXKey, @(label.frame.origin.x),
+        // v0.0.17：不再锁 origin.x（宽度变化时左边界必然动），改锁 center.x —— 系统按容器
+        // 居中算出的中心，与文字宽度无关，宽度怎么变都不会偏。
+        objc_setAssociatedObject(label, &kTallTimeLockedCenterXKey, @(label.center.x),
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         // 首次命中、字体尚未被替换时 dump 原始分层结构（定位水平分界线根因）
         talltime_dumpStructure(label);
@@ -704,13 +706,20 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     // 这是分界线（上浅下深）的真正根源，字体层面的修改对它无效。
     talltime_flattenLegibility(label);
 
-    // 系统 layout 把 label frame 锁在固定值，字形放大后超出 bounds 不绘制。
-    // 在 %orig 之后按字体真实 lineHeight 撑大 frame；改 frame 不触发 layoutSubviews。
-    // v0.0.12 关键解耦：测高度必须用【不含宽度矩阵】的纯烘焙字体。
-    // 之前用 label.font（已含 scaleX 宽度矩阵），CoreText 的 matrix 会连带改变
-    // ascent/descent/lineHeight —— 宽度滑块一动，lineHeight 跟着变，撑出来的
-    // frame 高度也跟着变，于是视觉上"调宽度时数字高度也变了"。
-    // 数字实际高度由 HGHT 烘焙字形决定，与宽度矩阵无关，这里只取纯字体的行高。
+    // v0.0.17 根因修复（TallTime(16).log 稳定态铁证）：
+    //   width=0.60 → bounds={419.5,401} frame={251.7,401} tx=0.60 中心 262.4（右偏 92pt）
+    //   width=2.68 → bounds={95.1,401}  frame={254.7,401} tx=2.68 中心 100.2（左偏 70pt）
+    //   width=5.00 → bounds={50.9,401}  frame={254.7,401} tx=5.00 中心 78.1（左偏 92pt）
+    // 视觉宽度恒等于自然宽度 251~254 —— 滑块只推偏了中心，宽度根本没变。
+    // 机制：transform 生效后系统再调 setFrame:(自然宽度)，UIKit 把 frame 当"外接矩形"
+    // 反推 bounds = frame/scale，bounds 被放大 1/scale；文字按放大后的宽度重排版、再被
+    // transform 缩回去，视觉宽度正好又回到自然值，同时 bounds 变大把中心推偏；
+    // 高宽度时 bounds 被压到 50pt，文字挤窄换行 → 视觉高度抖动。
+    // 修法：①本函数所有几何写入都在 transform=identity 下做；②拦截 UILabel setFrame:
+    // 让系统写入同样在 identity 下落地；③水平中心锁死首次记录的 center.x。
+    CGAffineTransform restore = label.transform;
+    label.transform = CGAffineTransformIdentity;
+
     UIFont *measureFont = talltime_bakedFontForSlot(slot, wslot, targetSize);
     if (measureFont) {
         CGFloat neededH = ceil(measureFont.lineHeight) + 6.0;
@@ -720,38 +729,40 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
             label.frame = f;
         }
     }
-    // v0.0.14：撑高完成后同步 kid0 几何 + 应用宽度 scaleX（transform 只缩放 X，
-    // 不碰 Y → 高度恒定；字体已不再含宽度矩阵 → 不再牵连 ascent/descent）。
     talltime_syncRevealFrame(label, charWidth);
     label.clipsToBounds = NO;
     UIView *parent = label.superview;
     if (parent) parent.clipsToBounds = NO;
 
-    // 位置：x/y 都以首次记录的系统原始值为基准锁定。
-    // v0.0.15 的偏移根因：字形矩阵改了 advance width，系统 layout 按新宽度重新居中，
-    // origin.x 从 38 被推到 -605。v0.0.16 矩阵已去掉，再显式锁回原始 x 双保险。
-    // 此时 transform 仍是 identity，frame 是真实 bounds，写 frame 不会被反推。
+    // 位置：y 以首次记录的系统原始 y 为基准 + topOffset（identity 下写 frame，不会被反推）。
     CGFloat topOffset = talltime_currentTopOffset();
     NSNumber *savedY = objc_getAssociatedObject(label, &kTallTimeOriginalOriginYKey);
-    NSNumber *savedX = objc_getAssociatedObject(label, &kTallTimeOriginalOriginXKey);
     CGFloat baseY = savedY ? [savedY doubleValue] : label.frame.origin.y;
-    CGFloat baseX = savedX ? [savedX doubleValue] : label.frame.origin.x;
     CGRect nf = label.frame;
-    nf.origin.x = baseX;
     nf.origin.y = baseY + topOffset;
     label.frame = nf;
 
-    // v0.0.16 宽度：所有 frame/bounds 几何算完后最后一步才写 view.transform.scaleX。
-    // transform 只作用于渲染层，不改 advance width/bounds → 不触发 relayout、不偏移、高度恒定。
-    // 只对 _UIAnimatingLabel（日志 DSP: subs=0 的独立显示层）设；SBUILegibilityLabel 这条链
-    // 的显示层是 kid0，宽度交给 syncRevealFrame 设在 kid0 上 —— 分层各设一次，
-    // 避免外层+内层同时缩放导致 scaleX²（5X 变 25X）。
+    // 水平中心锁定：transform 以 center 为锚点缩放，中心不动 → 宽度任意变化都不偏移。
+    NSNumber *lockedCX = objc_getAssociatedObject(label, &kTallTimeLockedCenterXKey);
+    if (!lockedCX) {
+        lockedCX = @(label.center.x);
+        objc_setAssociatedObject(label, &kTallTimeLockedCenterXKey, lockedCX,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    CGPoint ctr = label.center;
+    if (fabs(ctr.x - [lockedCX doubleValue]) > 0.01) {
+        ctr.x = [lockedCX doubleValue];
+        label.center = ctr;
+    }
+
+    // 宽度：几何全部落定后最后一步才写 scaleX。只对真正显示层 _UIAnimatingLabel 设；
+    // SBUILegibilityLabel 这条链的显示层是 kid0，由 syncRevealFrame 设 —— 分层各一次，
+    // 避免外层+内层同时缩放变成 scaleX²（5X → 25X）。
     if ([NSStringFromClass([label class]) isEqualToString:@"_UIAnimatingLabel"]) {
-        CGAffineTransform want = fabs(charWidth - 1.0) > 0.001
+        label.transform = fabs(charWidth - 1.0) > 0.001
             ? CGAffineTransformMakeScale(charWidth, 1.0) : CGAffineTransformIdentity;
-        if (!CGAffineTransformEqualToTransform(label.transform, want)) {
-            label.transform = want;
-        }
+    } else {
+        label.transform = restore;
     }
 
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -848,6 +859,34 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
         return;
     }
     %orig(hidden);
+}
+
+%end
+
+// v0.0.17 几何防反推（本轮两个问题的真正根因）：
+// transform 一生效，系统（以及 UIKit 自己）再拿"自然宽度"调 setFrame: 时，会把 frame
+// 当外接矩形反推 bounds = frame / scale —— 0.6X 时 bounds 被撑到 419（文字按 419 重排后
+// 再缩 0.6，视觉宽度又回到自然值 → 滑块看似失效，中心被推偏 92pt）；5X 时 bounds 被压到
+// 50pt（文字挤窄换行 → 视觉高度抖动）。
+// 这里把写入临时放回 identity 落地（bounds = 自然尺寸），写完再按当前宽度恢复 scaleX。
+// scaleX 以 center 为锚点，中心不变 → 位置与高度都不受影响。
+%hook UILabel
+
+- (void)setFrame:(CGRect)frame {
+    BOOL kid = [objc_getAssociatedObject(self, &kTallTimeRevealedKey) boolValue];
+    BOOL anim = kid ? NO : [objc_getAssociatedObject(self, &kTallTimeAnimKey) boolValue];
+    if (!kid && !anim) {
+        %orig;
+        return;
+    }
+    CGFloat w = talltime_currentCharWidth();
+    if (fabs(w - 1.0) <= 0.001 || CGAffineTransformIsIdentity(self.transform)) {
+        %orig;
+        return;
+    }
+    self.transform = CGAffineTransformIdentity;
+    %orig;
+    self.transform = CGAffineTransformMakeScale(w, 1.0);
 }
 
 %end

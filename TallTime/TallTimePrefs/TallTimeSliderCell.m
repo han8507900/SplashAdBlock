@@ -75,7 +75,7 @@
 }
 
 - (void)talltime_updateLabel {
-    NSString *value = [NSString stringWithFormat:@"%.2fx", self.slider.value];
+    NSString *value = [NSString stringWithFormat:@"%.1fx", self.slider.value];
     self.valueLabel.text = value;
     self.slider.accessibilityValue = value;
 }

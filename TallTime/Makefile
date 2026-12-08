@@ -10,7 +10,7 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = TallTime
 TallTime_FILES = $(wildcard Hooks/*.xm Sources/*.m)
 TallTime_CFLAGS = -fobjc-arc -I./Headers -I./Sources
-TallTime_FRAMEWORKS = UIKit Foundation CoreFoundation
+TallTime_FRAMEWORKS = UIKit Foundation CoreFoundation CoreText
 TallTime_LIBRARIES = substrate
 
 include $(THEOS_MAKE_PATH)/tweak.mk

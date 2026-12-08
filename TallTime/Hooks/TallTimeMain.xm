@@ -36,7 +36,7 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.17";
+static NSString *const kTallTimeVersion = @"0.0.18";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeRevealedKey = 9;   // kid0 已被我们显示出来（幂等标记）
 static const char kTallTimeAnimKey = 10;      // _UIAnimatingLabel 已标记（真正显示层）
@@ -78,6 +78,9 @@ static NSString *talltime_logPath(void) {
 static NSAttributedString *talltime_attributedBySlot(NSAttributedString *attr, NSInteger slot,
                                                      NSInteger wslot, CGFloat targetSize,
                                                      CGFloat charWidth, BOOL *changed);
+// v0.0.18 前置声明：颜色工具定义在 flattenLegibility 之前、但被更早的函数调用。
+static UIColor *talltime_solidTextColor(UIView *legView);
+static void talltime_applySolidColor(UILabel *l, UIColor *color);
 
 static NSInteger talltime_logLines = 0;
 static void talltime_log(NSString *msg) {
@@ -204,6 +207,20 @@ static CGFloat talltime_currentTopOffset(void) {
     return v;
 }
 
+// v0.0.18：纯色数字开关（默认开）。关掉则保留系统原生的"深色半透明"。
+static BOOL talltime_solidEnabled(void) {
+    id value = [[TallTimeConfig talltime_shared] talltime_valueForKey:@"solidColor"
+                                                        defaultValue:@(YES)];
+    return [value isKindOfClass:[NSNumber class]] ? [value boolValue] : YES;
+}
+
+// v0.0.18：纯色模式下用纯白（关闭 = 跟随壁纸取色）。
+static BOOL talltime_forceWhite(void) {
+    id value = [[TallTimeConfig talltime_shared] talltime_valueForKey:@"whiteColor"
+                                                        defaultValue:@(NO)];
+    return [value isKindOfClass:[NSNumber class]] ? [value boolValue] : NO;
+}
+
 // stretchScale 1.0~5.0 -> slot 0~16
 static NSInteger talltime_slotForScale(CGFloat scale) {
     NSInteger slot = (NSInteger)lround((scale - 1.0) / 4.0 * (double)(kTallTimeSlotCount - 1));
@@ -297,6 +314,15 @@ static void talltime_applyAnimatingLabel(UILabel *l, NSInteger slot, NSInteger w
     if (changed) {
         talltime_applyDepth++;
         l.attributedText = newAttr;   // 只换字体，动态色/阴影/取色属性全部保留
+        talltime_applyDepth--;
+    }
+
+    // v0.0.18：纯色模式 —— 这条链（CSProminentTimeView 下的 _UIAnimatingLabel）
+    // 同样要改不透明单色，否则两条链颜色不一致会看出重影/色差。
+    UIColor *solid = talltime_solidTextColor(nil);
+    if (solid) {
+        talltime_applyDepth++;   // 防 setAttributedText: 回环触发 applyToLabel
+        talltime_applySolidColor(l, solid);
         talltime_applyDepth--;
     }
 
@@ -539,6 +565,122 @@ static void talltime_dumpLegibilityView(UIView *view) {
 // 釜底抽薪：把自绘的 SBUILegibilityView 藏掉，改为显示持有真实文字的 kid0
 // （普通 UILabel，字体已被 v0.0.9 换成烘焙字体），用单层不透明文字绘制，
 // 彻底绕开易读性双层着色体系——这是分界线唯一根治方式。
+// ============================================================================
+// v0.0.18 颜色根治
+//
+// 截图逐像素采样铁证（e4ba1510.jpg，1179x2556）：
+//   数字"1"的同一根竖笔沿 y 采样：y=380 (119,118,100) 灰、y=860 (97,113,25) 深绿、
+//   y=940 (143,102,22) 橙（招牌从数字里透出来）。
+// → 数字是【深色 + 半透明】，颜色完全由背后的壁纸决定：压亮天空发灰、压树叶变绿、
+//    压招牌变橙。所谓"分界线"就是壁纸明暗交界被半透明数字透出来的那条边。
+//   这是 iOS 17.3 按壁纸明暗自动调深色的原生行为，字形一旦放大到几倍，
+//   整片发灰就非常明显（用户历次"变灰"投诉的同一个根）。
+//
+// 修法：纯色模式（默认开）——把数字改成【不透明单色】，颜色可选：
+//   ①跟随壁纸取色（默认）：从 SBUILegibilityView 的 legibilitySettings / drawingColor
+//     读系统自己算出来的壁纸色（就是用户说的"壁纸绿"），读不到时用苔绿兜底；
+//   ②纯白。
+// 同时强制整条文字链 alpha=1、layer.opacity=1，杜绝背景再透过来。
+// ============================================================================
+static UIColor *talltime_opaqueColor(UIColor *color) {
+    if (![color isKindOfClass:[UIColor class]]) return nil;
+    UIColor *resolved = color;
+    if ([color respondsToSelector:@selector(resolvedColorWithTraitCollection:)]) {
+        @try {
+            UIColor *r = [color resolvedColorWithTraitCollection:[UITraitCollection currentTraitCollection]];
+            if (r) resolved = r;
+        } @catch (NSException *e) {}
+    }
+    CGColorRef cg = resolved.CGColor;
+    UIColor *plain = cg ? [UIColor colorWithCGColor:cg] : resolved;
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if ([plain getRed:&r green:&g blue:&b alpha:&a]) {
+        // 半透明色直接把 alpha 拉满（保留色相），这是消除"透背景"的关键一步。
+        return [UIColor colorWithRed:r green:g blue:b alpha:1.0];
+    }
+    CGFloat w = 0;
+    if ([plain getWhite:&w alpha:&a]) return [UIColor colorWithWhite:w alpha:1.0];
+    return [plain colorWithAlphaComponent:1.0];
+}
+
+// 苔绿兜底：读不到系统取色时用它，至少是"壁纸绿"而不是灰。
+static UIColor *talltime_fallbackTint(void) {
+    return [UIColor colorWithRed:0.35 green:0.55 blue:0.16 alpha:1.0];
+}
+
+// 一次性从 SBUILegibilityView 里挖系统算好的壁纸取色（drawingColor / settings 里的色）。
+static UIColor *talltime_wallpaperTint(UIView *legView) {
+    static UIColor *cached = nil;
+    static BOOL probed = NO;
+    // 还没碰到真正的 legView 时不要锁定结论（否则先跑的链会把 nil 缓存住）。
+    if (probed || !legView) return cached;
+    probed = YES;
+
+    NSMutableArray *candidates = [NSMutableArray array];
+    if (legView) {
+        for (NSString *key in @[@"drawingColor", @"shadowColor"]) {
+            @try {
+                id v = [legView valueForKey:key];
+                if ([v isKindOfClass:[UIColor class]]) [candidates addObject:v];
+            } @catch (NSException *e) {}
+        }
+        id settings = nil;
+        @try { settings = [legView valueForKey:@"legibilitySettings"]; } @catch (NSException *e) {}
+        if (settings) {
+            for (NSString *key in @[@"drawingColor", @"primaryColor", @"color",
+                                    @"backgroundColor", @"secondaryColor"]) {
+                @try {
+                    id v = [settings valueForKey:key];
+                    if ([v isKindOfClass:[UIColor class]]) [candidates addObject:v];
+                } @catch (NSException *e) {}
+            }
+        }
+    }
+
+    UIColor *picked = nil;
+    NSString *logLine = @"";
+    for (UIColor *c in candidates) {
+        UIColor *op = talltime_opaqueColor(c);
+        if (!op) continue;
+        CGFloat r = 0, g = 0, b = 0, a = 1;
+        [op getRed:&r green:&g blue:&b alpha:&a];
+        CGFloat mx = MAX(r, MAX(g, b)), mn = MIN(r, MIN(g, b));
+        CGFloat sat = mx > 0.001 ? (mx - mn) / mx : 0.0;
+        logLine = [logLine stringByAppendingFormat:@" %@=(%.2f,%.2f,%.2f,s=%.2f)",
+                   NSStringFromClass([c class]), r, g, b, sat];
+        // 只要带明显色相的就采用（纯白/纯黑这种无彩色不是"壁纸取色"）。
+        if (sat > 0.12 && mx > 0.15 && !picked) picked = op;
+    }
+
+    cached = picked;
+    talltime_log([NSString stringWithFormat:@"[TT][TINT] picked=%@ cands:%@",
+                  picked ? @"YES" : @"nil", logLine.length ? logLine : @" (none)"]);
+    return cached;
+}
+
+// 当前应该用的文字色（nil = 保持系统原生）。
+static UIColor *talltime_solidTextColor(UIView *legView) {
+    if (!talltime_solidEnabled()) return nil;
+    if (talltime_forceWhite()) return [UIColor colorWithWhite:1.0 alpha:1.0];
+    UIColor *tint = talltime_wallpaperTint(legView);
+    return tint ?: talltime_fallbackTint();
+}
+
+// 把 label / attributedText 的颜色统一改成不透明单色，并去掉阴影（阴影也会让字发灰）。
+static void talltime_applySolidColor(UILabel *l, UIColor *color) {
+    if (!l || !color) return;
+    l.textColor = color;
+    if (l.attributedText.length) {
+        NSMutableAttributedString *m = [l.attributedText mutableCopy];
+        NSRange all = NSMakeRange(0, m.length);
+        [m addAttribute:NSForegroundColorAttributeName value:color range:all];
+        [m removeAttribute:NSShadowAttributeName range:all];
+        if (![m isEqualToAttributedString:l.attributedText]) l.attributedText = m;
+    }
+    l.alpha = 1.0;
+    l.layer.opacity = 1.0;
+}
+
 static void talltime_flattenLegibility(UIView *label) {
     UIView *legView = nil;
     UILabel *textSource = nil;
@@ -579,11 +721,22 @@ static void talltime_flattenLegibility(UIView *label) {
             objc_setAssociatedObject(textSource, &kTallTimeRevealedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         textSource.clipsToBounds = NO;
+
+        // v0.0.18：纯色模式 —— 把显示层改成不透明单色（壁纸取色/纯白），
+        // 并强制 alpha=1，彻底断掉"背景透过来 → 上下明暗不同 → 看着发灰/有分界"。
+        UIColor *solid = talltime_solidTextColor(legView);
+        if (solid) {
+            talltime_applyDepth++;
+            talltime_applySolidColor(textSource, solid);
+            if ([label isKindOfClass:[UILabel class]]) talltime_applySolidColor((UILabel *)label, solid);
+            talltime_applyDepth--;
+        }
+
         talltime_log([NSString stringWithFormat:
-            @"[TT][REVEAL] legHidden=%d srcClass=%@ srcHidden=%d srcFrame=%@ srcColor=%@ attrLen=%lu",
+            @"[TT][REVEAL] legHidden=%d srcClass=%@ srcHidden=%d srcFrame=%@ srcColor=%@ attrLen=%lu solid=%@",
             legView.hidden, NSStringFromClass([textSource class]), textSource.hidden,
             NSStringFromCGRect(textSource.frame), textSource.textColor ?: @"nil",
-            (unsigned long)textSource.attributedText.length]);
+            (unsigned long)textSource.attributedText.length, solid ?: @"native"]);
     }
 
     // ⑤ 一次性 dump 自绘层结构，便于下版若仍有残留时精准 hook

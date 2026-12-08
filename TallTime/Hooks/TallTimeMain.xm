@@ -151,15 +151,18 @@ static CGFloat talltime_targetHGHT(void) {
     return 100.0 + (talltime_currentScale() - 1.0) * 400.0;
 }
 
+// UIFontDescriptorVariationAttribute 在部分 SDK 未以常量暴露，直接使用其字面量 key。
+static NSString *const kTallTimeVariationAttr = @"NSFontVariationAttribute";
+
 static UIFont *talltime_fontBySettingHGHT(UIFont *base, CGFloat hght) {
     if (!base) return nil;
     UIFontDescriptor *desc = base.fontDescriptor;
     if (!desc) return nil;
-    NSDictionary *existing = [desc objectForKey:UIFontDescriptorVariationAttribute];
+    NSDictionary *existing = [desc objectForKey:kTallTimeVariationAttr];
     NSMutableDictionary *vars = existing ? [existing mutableCopy] : [NSMutableDictionary dictionary];
     vars[@"HGHT"] = @(hght);
     UIFontDescriptor *newDesc = [desc fontDescriptorByAddingAttributes:@{
-        UIFontDescriptorVariationAttribute: vars
+        kTallTimeVariationAttr: vars
     }];
     UIFont *result = [UIFont fontWithDescriptor:newDesc size:base.pointSize] ?: base;
 
@@ -167,7 +170,7 @@ static UIFont *talltime_fontBySettingHGHT(UIFont *base, CGFloat hght) {
         talltime_fontDiagnosed = YES;
         talltime_log([NSString stringWithFormat:
             @"[TT][FONTDBG] family=%@ name=%@ size=%.1f vars=%@ -> result=%@ size=%.1f",
-            desc.fontFamilyName ?: @"(nil)", desc.fontName ?: @"(nil)", base.pointSize,
+            base.familyName ?: @"(nil)", base.fontName ?: @"(nil)", base.pointSize,
             existing ?: @"{}", result.fontName ?: @"(nil)", result.pointSize]);
     }
     return result;

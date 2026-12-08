@@ -22,8 +22,9 @@
 // ============================================================================
 
 static NSString *const kTallTimeVersion = @"0.0.1";
-static NSString *const kTallTimeOriginalTransformKey = @"talltime_originalTransform";
-static NSString *const kTallTimeLastScaleKey = @"talltime_lastScale";
+// ARC 下 associated object 的 key 必须是 const void *，用静态 char 取地址
+static const char kTallTimeOriginalTransformKey;
+static const char kTallTimeLastScaleKey;
 
 // ---------- 轻量日志（覆盖写单文件，SpringBoard 可写全局目录，失败回退自身沙盒） ----------
 static NSString *talltime_logPath(void) {
@@ -123,10 +124,10 @@ static void talltime_applyStretch(UIView *timeView, BOOL isProminent, NSString *
     UIView *label = talltime_findTextLabel(timeView, isProminent);
     if (!label) return;
 
-    NSValue *anchor = objc_getAssociatedObject(label, kTallTimeOriginalTransformKey);
+    NSValue *anchor = objc_getAssociatedObject(label, &kTallTimeOriginalTransformKey);
     if (!anchor) {
         anchor = [NSValue valueWithCGAffineTransform:label.transform];
-        objc_setAssociatedObject(label, kTallTimeOriginalTransformKey, anchor,
+        objc_setAssociatedObject(label, &kTallTimeOriginalTransformKey, anchor,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         talltime_log([NSString stringWithFormat:
             @"[TT][ANCHOR] view=%@ label=%@ transform=%@ via=%@",
@@ -135,7 +136,7 @@ static void talltime_applyStretch(UIView *timeView, BOOL isProminent, NSString *
     }
 
     CGFloat scale = talltime_currentScale();
-    NSNumber *last = objc_getAssociatedObject(label, kTallTimeLastScaleKey);
+    NSNumber *last = objc_getAssociatedObject(label, &kTallTimeLastScaleKey);
     if (last && fabs([last doubleValue] - scale) < 0.001 &&
         CGAffineTransformEqualToTransform(label.transform,
             CGAffineTransformScale(anchor.CGAffineTransformValue, 1.0, scale))) {
@@ -148,7 +149,7 @@ static void talltime_applyStretch(UIView *timeView, BOOL isProminent, NSString *
         label.transform = target;
         label.clipsToBounds = NO;
         timeView.clipsToBounds = NO;
-        objc_setAssociatedObject(label, kTallTimeLastScaleKey, @(scale),
+        objc_setAssociatedObject(label, &kTallTimeLastScaleKey, @(scale),
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         talltime_log([NSString stringWithFormat:
             @"[TT][STRETCH] view=%@ label=%@ scaleY=%.2f frame=%@ via=%@",

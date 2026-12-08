@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>title</key><string>锁屏时间纵向拉高</string>
+    <key>items</key>
+    <array>
+        <dict>
+            <key>cell</key><string>PSGroupCell</string>
+            <key>label</key><string>基本设置</string>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSwitchCell</string>
+            <key>label</key><string>启用插件</string>
+            <key>key</key><string>enabled</string>
+            <key>defaults</key><string>com.hzy.talltime</string>
+            <key>default</key><false/>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSTitleValueCell</string>
+            <key>cellClass</key><string>TallTimeSliderCell</string>
+            <key>label</key><string>纵向拉高</string>
+            <key>key</key><string>stretchScale</string>
+            <key>defaults</key><string>com.hzy.talltime</string>
+            <key>default</key><real>1.0</real>
+            <key>min</key><real>1.0</real>
+            <key>max</key><real>2.0</real>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSGroupCell</string>
+            <key>footerText</key><string>1.0 为原样，数值越大时间数字越高越瘦长，宽度不变。调整后无需注销，锁屏熄灭再点亮即可看到效果。长按锁屏编辑壁纸时插件自动让位，不影响系统字体编辑。</string>
+        </dict>
+
+    </array>
+</dict>
+</plist>

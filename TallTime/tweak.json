@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "name": "TallTime",
+  "id": "talltime",
+  "display_name": "锁屏时间纵向拉高",
+  "class_prefix": "TallTime",
+  "symbol_prefix": "talltime",
+  "package": "com.hzy.talltime",
+  "bundle": "com.apple.springboard",
+  "sdk_version": "16.5",
+  "minimum_ios": "14.0",
+  "preferences": true,
+  "slider": true,
+  "github_actions": true
+}

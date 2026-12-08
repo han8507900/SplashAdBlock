@@ -154,24 +154,64 @@ static CGFloat talltime_targetHGHT(void) {
 // UIFontDescriptorVariationAttribute 在部分 SDK 未以常量暴露，直接使用其字面量 key。
 static NSString *const kTallTimeVariationAttr = @"NSFontVariationAttribute";
 
+// 我们对 label 当前字体的名字做快照，避免重复日志
+static NSString *talltime_systemFontName = nil;
+
+// 关键：iOS 17 锁屏时间当前字体可能是 .SF Soft Time 等**静态字体，没有 HGHT 轴**，
+// 给它加轴无效（v0.0.2 实测 vars={} 且字体名不变）。必须真正替换成随包的可变字体
+// axs66.otf（SF Adaptive Soft Numeric，含 HGHT 轴），再设 HGHT。
+static UIFont *talltime_variableBaseFont(CGFloat size, NSString **usedName) {
+    NSArray *names = @[
+        @"SFAdaptiveSoftNumeric-hg100wd",
+        @"SF Adaptive Soft Numeric",
+        @".SF Adaptive Soft Numeric",
+        @"SFAdaptiveSoftNumeric"
+    ];
+    for (NSString *name in names) {
+        UIFont *f = [UIFont fontWithName:name size:size];
+        if (f) {
+            if (usedName) *usedName = name;
+            return f;
+        }
+    }
+    return nil;
+}
+
 static UIFont *talltime_fontBySettingHGHT(UIFont *base, CGFloat hght) {
     if (!base) return nil;
-    UIFontDescriptor *desc = base.fontDescriptor;
-    if (!desc) return nil;
+    CGFloat size = base.pointSize;
+
+    if (!talltime_systemFontName) {
+        talltime_systemFontName = base.fontName ?: @"(nil)";
+    }
+
+    NSString *usedName = nil;
+    UIFont *variableBase = talltime_variableBaseFont(size, &usedName);
+    UIFont *source = variableBase ?: base;   // 找不到随包字体才退回原字体
+    UIFontDescriptor *desc = source.fontDescriptor;
+    if (!desc) return base;
+
     NSDictionary *existing = [desc objectForKey:kTallTimeVariationAttr];
     NSMutableDictionary *vars = existing ? [existing mutableCopy] : [NSMutableDictionary dictionary];
     vars[@"HGHT"] = @(hght);
     UIFontDescriptor *newDesc = [desc fontDescriptorByAddingAttributes:@{
         kTallTimeVariationAttr: vars
     }];
-    UIFont *result = [UIFont fontWithDescriptor:newDesc size:base.pointSize] ?: base;
+    UIFont *result = [UIFont fontWithDescriptor:newDesc size:size] ?: source;
 
     if (!talltime_fontDiagnosed) {
         talltime_fontDiagnosed = YES;
+        // 构造 HGHT=100 对照字体，比较 ascender 判断 HGHT 轴是否真的生效
+        NSMutableDictionary *vars100 = [vars mutableCopy];
+        vars100[@"HGHT"] = @(100.0);
+        UIFontDescriptor *desc100 = [desc fontDescriptorByAddingAttributes:@{
+            kTallTimeVariationAttr: vars100
+        }];
+        UIFont *f100 = [UIFont fontWithDescriptor:desc100 size:size];
         talltime_log([NSString stringWithFormat:
-            @"[TT][FONTDBG] family=%@ name=%@ size=%.1f vars=%@ -> result=%@ size=%.1f",
-            base.familyName ?: @"(nil)", base.fontName ?: @"(nil)", base.pointSize,
-            existing ?: @"{}", result.fontName ?: @"(nil)", result.pointSize]);
+            @"[TT][FONTDBG] sys=%@ varbase=%@(%@) -> result=%@ | asc100=%.1f ascH=%.1f",
+            talltime_systemFontName, usedName ?: @"NONE", variableBase.fontName ?: @"(nil)",
+            result.fontName ?: @"(nil)", f100.ascender, result.ascender]);
     }
     return result;
 }

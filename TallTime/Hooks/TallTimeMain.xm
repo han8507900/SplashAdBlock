@@ -36,7 +36,7 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.14";
+static NSString *const kTallTimeVersion = @"0.0.15";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeRevealedKey = 9;   // kid0 已被我们显示出来（幂等标记）
 static const char kTallTimeAnimKey = 10;      // _UIAnimatingLabel 已标记（真正显示层）
@@ -54,6 +54,7 @@ static BOOL talltime_fontDiagnosed = NO;
 static BOOL talltime_structureDumped = NO;
 static BOOL talltime_kidDumped = NO;
 static BOOL talltime_animDumped = NO;
+static BOOL talltime_displayDumped = NO;
 
 // ---------- 轻量日志（覆盖写单文件，SpringBoard 可写全局目录，失败回退自身沙盒） ----------
 static NSString *talltime_logPath(void) {
@@ -234,25 +235,40 @@ static UIFont *talltime_bakedFontForSlot(NSInteger slot, NSInteger wslot, CGFloa
     return nil;
 }
 
+// v0.0.15：宽度烘进 CoreText 字形矩阵（只缩放 X，Y 保持 1）。这是 v0.0.11~v0.0.13
+// 已验证唯一能在真正显示层 _UIAnimatingLabel 上生效的方式（attributedText 持有 CTFont，
+// UIKit 按 fontName 重建也不会丢矩阵）。v0.0.14 改成 kid0 的 view.transform 后宽度失效
+// ——kid0 在 SBUILegibilityLabel 内部、用户根本看不到，显示层 _UIAnimatingLabel 的
+// tx 全程恒为 1.00。高度问题不再靠"去掉矩阵"回避，而是在 applyAnimatingLabel 里用
+// NSBaselineOffsetAttributeName + 固定行高精确抵消矩阵带来的 ascent 漂移。
+static UIFont *talltime_horizontallyScaledFont(UIFont *font, CGFloat scaleX) {
+    if (!font || fabs(scaleX - 1.0) < 0.001) return font;
+    CTFontRef ct = (__bridge CTFontRef)font;
+    CGFontRef gf = CTFontCopyGraphicsFont(ct, NULL);
+    if (!gf) return font;
+    CGAffineTransform m = CGAffineTransformMakeScale(scaleX, 1.0);
+    CTFontRef scaled = CTFontCreateWithGraphicsFont(gf, CTFontGetSize(ct), &m, NULL);
+    CGFontRelease(gf);
+    if (!scaled) return font;
+    return (__bridge_transfer UIFont *)scaled;
+}
+
 static UIFont *talltime_fontBySlot(UIFont *base, NSInteger slot, NSInteger wslot,
                                    CGFloat targetSize, CGFloat charWidth) {
     if (!base) return nil;
     UIFont *baked = talltime_bakedFontForSlot(slot, wslot, targetSize);
     if (!baked) return base;
 
-    // v0.0.14：宽度不再烘进字体矩阵。CoreText 的非均匀 scale 矩阵会连带改变
-    // ascent/descent/leading，字形在 frame 内上下撑移 → 视觉上"调宽度时高度变化"。
-    // 字体只负责高度(HGHT)和粗度(wght)；宽度改由 kid0 的 view.transform.scaleX 承担
-    // （kid0 是普通 UILabel、不是动画 label，transform 不会被 presentation layer 覆盖）。
-    UIFont *finalFont = baked;
+    UIFont *finalFont = talltime_horizontallyScaledFont(baked, charWidth);
+    if (!finalFont) finalFont = baked;
 
     if (!talltime_fontDiagnosed) {
         talltime_fontDiagnosed = YES;
         talltime_log([NSString stringWithFormat:
-            @"[TT][BAKE] sys=%@ baseSize=%.1f -> slot=%ld wslot=%ld font=%@ size=%.1f (target=%.1f) width=%.2f final=%@",
+            @"[TT][BAKE] sys=%@ baseSize=%.1f -> slot=%ld wslot=%ld font=%@ size=%.1f (target=%.1f) width=%.2f final=%@ asc=%.1f/%.1f",
             base.fontName ?: @"(nil)", base.pointSize, (long)slot, (long)wslot,
             baked.fontName ?: @"(nil)", baked.pointSize, targetSize, charWidth,
-            finalFont.fontName ?: @"(nil)"]);
+            finalFont.fontName ?: @"(nil)", baked.ascender, finalFont.ascender]);
     }
     return finalFont;
 }
@@ -297,24 +313,80 @@ static void talltime_applyAnimatingLabel(UILabel *l, NSInteger slot, NSInteger w
     if (!fg) fg = [UIColor whiteColor];
     UIColor *opaqueFg = talltime_staticOpaqueColor(fg);
 
+    // v0.0.15 高度锁定：宽度矩阵的 X 缩放会连带改变 CTFont 的 ascent/leading，
+    // 使字形基线上移/下移 → 视觉上"调宽度高度变化"。用纯烘焙字体（不含矩阵）
+    // 的 ascender 与 lineHeight 作基准，通过 baselineOffset + 固定行高把布局
+    // 精确拉回，字形 X 方向照常拉伸，Y 方向纹丝不动。
+    UIFont *plainFont = talltime_bakedFontForSlot(slot, wslot, targetSize);
+    CGFloat baselineOffset = plainFont ? (plainFont.ascender - finalFont.ascender) : 0.0;
+    NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+    if (plainFont) {
+        para.minimumLineHeight = plainFont.lineHeight;
+        para.maximumLineHeight = plainFont.lineHeight;
+    }
+
     NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
     attrs[NSFontAttributeName] = finalFont;
     attrs[NSForegroundColorAttributeName] = opaqueFg;
+    attrs[NSBaselineOffsetAttributeName] = @(baselineOffset);
+    attrs[NSParagraphStyleAttributeName] = para;
     NSAttributedString *newAttr = [[NSAttributedString alloc] initWithString:text attributes:attrs];
 
     talltime_applyDepth++;
     l.attributedText = newAttr;   // 走富文本，CoreText 矩阵保留；不碰 l.font
+    l.textColor = opaqueFg;       // 双保险：textColor 也钉死静态白，杜绝 labelColor 自适应
     l.alpha = 1.0;
     l.layer.opacity = 1.0;
     talltime_applyDepth--;
 
+    // v0.0.15 变灰根治：真正显示层是 _UIAnimatingLabel（CSProminentTimeView）。
+    // v0.0.14 只清了 SBUILegibilityLabel 子树，显示层的 colorFilter 从未清除，
+    // 导致数字压到浅色帽子时被 legibility 引擎染灰。这里清 label 自身 + 父链
+    // （至 CSProminentTimeView）的全部滤镜，并强制合成模式为 normal。
+    UIView *chain = (UIView *)l;
+    NSInteger guard = 0;
+    while (chain && guard++ < 5) {
+        @try {
+            chain.layer.filters = nil;
+            chain.layer.compositingFilter = nil;
+            chain.layer.backgroundFilters = nil;
+            chain.layer.opacity = 1.0;
+        } @catch (NSException *e) {}
+        chain = chain.superview;
+    }
+
+    // 一次性 dump 真正显示链的子视图与滤镜，便于下版定位任何残留变灰来源。
+    if (!talltime_displayDumped) {
+        talltime_displayDumped = YES;
+        UIView *pv = (UIView *)l;
+        NSInteger dg = 0;
+        while (pv && dg++ < 3) {
+            talltime_log([NSString stringWithFormat:
+                @"[TT][DSP] depth=%ld cls=%@ subs=%lu filters=%@ comp=%@ opacity=%.2f",
+                (long)(dg - 1), NSStringFromClass([pv class]),
+                (unsigned long)pv.subviews.count,
+                pv.layer.filters ? @"YES" : @"nil",
+                pv.layer.compositingFilter ?: @"nil", pv.layer.opacity]);
+            for (UIView *skid in pv.subviews) {
+                talltime_log([NSString stringWithFormat:
+                    @"[TT][DSP]   kid=%@ hid=%d filters=%@ comp=%@ frame=%@",
+                    NSStringFromClass([skid class]), skid.hidden,
+                    skid.layer.filters ? @"YES" : @"nil",
+                    skid.layer.compositingFilter ?: @"nil",
+                    NSStringFromCGRect(skid.frame)]);
+            }
+            pv = pv.superview;
+        }
+    }
+
     if (!talltime_animDumped) {
         talltime_animDumped = YES;
         talltime_log([NSString stringWithFormat:
-            @"[TT][ANIM] font=%@ fg=%@ alpha=%.2f text=%@ bounds=%@ tx=%.2f",
+            @"[TT][ANIM] font=%@ fg=%@ alpha=%.2f text=%@ bounds=%@ tx=%.2f baseOff=%.1f plainAsc=%.1f finAsc=%.1f",
             finalFont.fontName ?: @"nil", fg ?: @"nil",
             [opaqueFg isKindOfClass:[UIColor class]] ? CGColorGetAlpha(opaqueFg.CGColor) : -1,
-            text, NSStringFromCGRect(l.bounds), l.transform.a]);
+            text, NSStringFromCGRect(l.bounds), l.transform.a,
+            baselineOffset, plainFont.ascender, finalFont.ascender]);
     }
 }
 
@@ -682,18 +754,16 @@ static void talltime_flattenLegibility(UIView *label) {
 // 拿到系统未撑高的 442pt vs 撑高后的 449pt，导致 srcFrame 高度在两者间跳动，
 // 视觉上"调宽度/每次点亮高度都在变"。现在每轮都用最终高度，恒定。
 static void talltime_syncRevealFrame(UIView *label, CGFloat charWidth) {
+    (void)charWidth;  // v0.0.15：宽度已回到字体矩阵，kid0 不再套 transform
     for (UIView *kid in label.subviews) {
         if (![objc_getAssociatedObject(kid, &kTallTimeRevealedKey) boolValue]) continue;
-        // v0.0.14：用 bounds+center 定位（不受 transform 反推影响）。
-        // 先把 transform 复位 Identity，设好几何，最后再写 scaleX —— 之后本轮
-        // 不再读写 kid.frame，避免 UIKit 把 frame 当外接矩形反推 bounds。
+        // v0.0.15：transform 恒为 Identity。宽度烘进字形（字体矩阵），
+        // 这里只把 kid0 几何同步到 label 最终 bounds，绝不再写 scaleX，
+        // 避免与字体矩阵双重缩放、也避免 frame 外接矩形反推 bounds。
         kid.transform = CGAffineTransformIdentity;
         CGSize s = label.bounds.size;
         kid.bounds = CGRectMake(0, 0, s.width, s.height);
         kid.center = CGPointMake(s.width / 2.0, s.height / 2.0);
-        if (fabs(charWidth - 1.0) > 0.001) {
-            kid.transform = CGAffineTransformMakeScale(charWidth, 1.0);
-        }
     }
 }
 

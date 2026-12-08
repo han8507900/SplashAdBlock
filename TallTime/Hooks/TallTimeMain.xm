@@ -36,7 +36,7 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.18";
+static NSString *const kTallTimeVersion = @"0.0.19";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeRevealedKey = 9;   // kid0 已被我们显示出来（幂等标记）
 static const char kTallTimeAnimKey = 10;      // _UIAnimatingLabel 已标记（真正显示层）
@@ -55,6 +55,8 @@ static BOOL talltime_fontDiagnosed = NO;
 static BOOL talltime_structureDumped = NO;
 static BOOL talltime_kidDumped = NO;
 static BOOL talltime_animDumped = NO;
+// v0.0.19 可见性诊断节流（每 60 次 apply 打一行，够定位又不刷屏）
+static NSInteger talltime_visTick = 0;
 
 // ---------- 轻量日志（覆盖写单文件，SpringBoard 可写全局目录，失败回退自身沙盒） ----------
 static NSString *talltime_logPath(void) {
@@ -604,8 +606,9 @@ static UIColor *talltime_opaqueColor(UIColor *color) {
 }
 
 // 苔绿兜底：读不到系统取色时用它，至少是"壁纸绿"而不是灰。
+// v0.0.19：原 (0.35,0.55,0.16) 压在花哨壁纸上偏暗、用户反馈"看不清楚"，整体提亮。
 static UIColor *talltime_fallbackTint(void) {
-    return [UIColor colorWithRed:0.35 green:0.55 blue:0.16 alpha:1.0];
+    return [UIColor colorWithRed:0.36 green:0.78 blue:0.26 alpha:1.0];
 }
 
 // 一次性从 SBUILegibilityView 里挖系统算好的壁纸取色（drawingColor / settings 里的色）。
@@ -709,9 +712,19 @@ static void talltime_flattenLegibility(UIView *label) {
     // frame 同步移到 applyToLabel 撑高之后统一做（talltime_syncRevealFrame）。
     // 每帧强制 legView.hidden=YES 对抗系统 layout 重置；不再清任何滤镜。
     if (legView && textSource) {
-        // 打标记，setHidden: hook 会强制此层永远 hidden（对抗系统任意时机重置）
+        // 打标记，setHidden:/setAlpha:/updateImage/setImage: 会强制此层永不参与合成
         objc_setAssociatedObject(legView, &kTallTimeLegKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (!legView.hidden) legView.hidden = YES;
+        // v0.0.19：hidden 会被系统 layout/动画重置，再压 alpha + 子视图 + 清 image 三层保险。
+        // 用户实测（v0.0.18 截图）：数字仍是半透明且上下分段 —— 说明可见的一直是这层
+        // legibility 自绘层（按背景明暗分段染色），我们 reveal 的 kid0 被系统每帧设回 hidden。
+        if (legView.alpha != 0.0) legView.alpha = 0.0;
+        for (UIView *sub in legView.subviews) {
+            if (!sub.hidden) sub.hidden = YES;
+        }
+        if ([legView respondsToSelector:@selector(setImage:)]) {
+            @try { ((void (*)(id, SEL, id))objc_msgSend)(legView, @selector(setImage:), nil); } @catch (NSException *e) {}
+        }
         if (textSource.hidden || !textSource.alpha) {
             textSource.hidden = NO;
             textSource.alpha = 1.0;
@@ -737,6 +750,26 @@ static void talltime_flattenLegibility(UIView *label) {
             legView.hidden, NSStringFromClass([textSource class]), textSource.hidden,
             NSStringFromCGRect(textSource.frame), textSource.textColor ?: @"nil",
             (unsigned long)textSource.attributedText.length, solid ?: @"native"]);
+
+        // v0.0.19 可见性诊断：确认到底哪一层在真正绘制（每 60 次打一行）
+        if (++talltime_visTick % 60 == 1) {
+            UIView *animView = nil;
+            for (UIView *sib in label.superview.subviews) {
+                if ([NSStringFromClass([sib class]) isEqualToString:@"_UIAnimatingLabel"]) {
+                    animView = sib;
+                    break;
+                }
+            }
+            id img = nil;
+            @try { img = [legView valueForKey:@"image"]; } @catch (NSException *e) {}
+            talltime_log([NSString stringWithFormat:
+                @"[TT][VIS] kid0 h=%d a=%.2f tr=%.2f | leg h=%d a=%.2f img=%@ | lbl %@ h=%d a=%.2f contents=%@ | anim h=%d a=%.2f",
+                textSource.hidden, textSource.alpha, textSource.transform.a,
+                legView.hidden, legView.alpha, img ? @"YES" : @"nil",
+                NSStringFromClass([label class]), label.hidden, label.alpha,
+                label.layer.contents ? @"YES" : @"nil",
+                animView ? (int)animView.hidden : -1, animView ? animView.alpha : -1.0]);
+        }
     }
 
     // ⑤ 一次性 dump 自绘层结构，便于下版若仍有残留时精准 hook
@@ -1004,6 +1037,8 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
 // v0.0.14 变灰根治：系统会在 layout/动画任意时机把自绘 legibility 层设回
 // hidden=NO，它带着按壁纸明暗着色的 colorFilter，叠在浅色帽子上就把字染灰。
 // 对我们标记过的实例强制 setHidden:YES，让它彻底不参与合成。
+// v0.0.19 加厚：hidden 之外再压 alpha=0、setImage:nil、updateImage 直接空转，
+// 让这层连快照都生成不出来（用户实测它一直在画半透明分段字）。
 %hook SBUILegibilityView
 
 - (void)setHidden:(BOOL)hidden {
@@ -1012,6 +1047,27 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
         return;
     }
     %orig(hidden);
+}
+
+- (void)setAlpha:(CGFloat)alpha {
+    if ([objc_getAssociatedObject(self, &kTallTimeLegKey) boolValue]) {
+        %orig(0.0);
+        return;
+    }
+    %orig(alpha);
+}
+
+- (void)setImage:(UIImage *)image {
+    if ([objc_getAssociatedObject(self, &kTallTimeLegKey) boolValue]) {
+        %orig(nil);
+        return;
+    }
+    %orig(image);
+}
+
+- (void)updateImage {
+    if ([objc_getAssociatedObject(self, &kTallTimeLegKey) boolValue]) return;
+    %orig;
 }
 
 %end
@@ -1024,6 +1080,26 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
 // 这里把写入临时放回 identity 落地（bounds = 自然尺寸），写完再按当前宽度恢复 scaleX。
 // scaleX 以 center 为锚点，中心不变 → 位置与高度都不受影响。
 %hook UILabel
+
+// v0.0.19：系统每帧 layout 都会把我们 reveal 出来的 kid0（真实文字源 UILabel）
+// 设回 hidden=YES，导致真正可见的一直是 legibility 自绘层（半透明、按背景分段
+// 染色）—— 这就是"设了纯色却不生效、还是分段"的原因。这里对带标记的 kid0
+// 强制 hidden=NO / alpha=1，把它钉成唯一可见的文字层。
+- (void)setHidden:(BOOL)hidden {
+    if ([objc_getAssociatedObject(self, &kTallTimeRevealedKey) boolValue]) {
+        %orig(NO);
+        return;
+    }
+    %orig(hidden);
+}
+
+- (void)setAlpha:(CGFloat)alpha {
+    if ([objc_getAssociatedObject(self, &kTallTimeRevealedKey) boolValue]) {
+        %orig(1.0);
+        return;
+    }
+    %orig(alpha);
+}
 
 - (void)setFrame:(CGRect)frame {
     BOOL kid = [objc_getAssociatedObject(self, &kTallTimeRevealedKey) boolValue];

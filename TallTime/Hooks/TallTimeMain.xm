@@ -36,13 +36,14 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.15";
+static NSString *const kTallTimeVersion = @"0.0.16";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeRevealedKey = 9;   // kid0 已被我们显示出来（幂等标记）
 static const char kTallTimeAnimKey = 10;      // _UIAnimatingLabel 已标记（真正显示层）
 static const char kTallTimeLegKey = 11;       // v0.0.14：需要强制隐藏的 SBUILegibilityView
 static const char kTallTimeOriginalSizeKey = 3;
 static const char kTallTimeOriginalOriginYKey = 4;
+static const char kTallTimeOriginalOriginXKey = 5;   // v0.0.16：锁定原始 x，杜绝居中偏移
 static const NSInteger kTallTimeSlotCount = 17;        // 高度档 0..16 (scale 1..5)
 static const NSInteger kTallTimeWeightSlotCount = 5;   // 粗度档 0..4 (weight 1..5)
 // 字号放大倍率：撑大 label frame 突破系统 119pt 裁剪。字形宽度由 HGHT 轴决定
@@ -73,9 +74,6 @@ static NSString *talltime_logPath(void) {
     });
     return path;
 }
-
-// v0.0.13 前置声明：动态色 resolve 成静态不透明色（定义在下方，多个函数调用）。
-static UIColor *talltime_staticOpaqueColor(UIColor *color);
 
 static NSInteger talltime_logLines = 0;
 static void talltime_log(NSString *msg) {
@@ -235,42 +233,27 @@ static UIFont *talltime_bakedFontForSlot(NSInteger slot, NSInteger wslot, CGFloa
     return nil;
 }
 
-// v0.0.15：宽度烘进 CoreText 字形矩阵（只缩放 X，Y 保持 1）。这是 v0.0.11~v0.0.13
-// 已验证唯一能在真正显示层 _UIAnimatingLabel 上生效的方式（attributedText 持有 CTFont，
-// UIKit 按 fontName 重建也不会丢矩阵）。v0.0.14 改成 kid0 的 view.transform 后宽度失效
-// ——kid0 在 SBUILegibilityLabel 内部、用户根本看不到，显示层 _UIAnimatingLabel 的
-// tx 全程恒为 1.00。高度问题不再靠"去掉矩阵"回避，而是在 applyAnimatingLabel 里用
-// NSBaselineOffsetAttributeName + 固定行高精确抵消矩阵带来的 ascent 漂移。
-static UIFont *talltime_horizontallyScaledFont(UIFont *font, CGFloat scaleX) {
-    if (!font || fabs(scaleX - 1.0) < 0.001) return font;
-    CTFontRef ct = (__bridge CTFontRef)font;
-    CGFontRef gf = CTFontCopyGraphicsFont(ct, NULL);
-    if (!gf) return font;
-    CGAffineTransform m = CGAffineTransformMakeScale(scaleX, 1.0);
-    CTFontRef scaled = CTFontCreateWithGraphicsFont(gf, CTFontGetSize(ct), &m, NULL);
-    CGFontRelease(gf);
-    if (!scaled) return font;
-    return (__bridge_transfer UIFont *)scaled;
-}
-
+// v0.0.16：宽度彻底从字形矩阵撤出。TallTime(15).log 铁证：字形矩阵 scaleX 会改变
+// CTFont 的 advance width（SBUILegibilityLabel bounds 240→1607），系统 layoutSubviews
+// 按新宽度重新居中，frame.origin.x 从 38 跳到 -605 —— 这就是"宽度<1X 整体偏移"。
+// 而且字形被横向拉伸后宽高比失衡，视觉上像"高度被调整"。
+// 正解：宽度改由显示层 view.transform.scaleX 承担——transform 只作用在渲染层，
+// 不改 bounds/advance width，绝不触发 relayout，origin 与高度都锁定不动。
+// 本函数只负责高度(HGHT)+粗度(wght)烘焙，宽度参数保留仅为接口兼容/日志。
 static UIFont *talltime_fontBySlot(UIFont *base, NSInteger slot, NSInteger wslot,
                                    CGFloat targetSize, CGFloat charWidth) {
     if (!base) return nil;
     UIFont *baked = talltime_bakedFontForSlot(slot, wslot, targetSize);
     if (!baked) return base;
 
-    UIFont *finalFont = talltime_horizontallyScaledFont(baked, charWidth);
-    if (!finalFont) finalFont = baked;
-
     if (!talltime_fontDiagnosed) {
         talltime_fontDiagnosed = YES;
         talltime_log([NSString stringWithFormat:
-            @"[TT][BAKE] sys=%@ baseSize=%.1f -> slot=%ld wslot=%ld font=%@ size=%.1f (target=%.1f) width=%.2f final=%@ asc=%.1f/%.1f",
+            @"[TT][BAKE] sys=%@ baseSize=%.1f -> slot=%ld wslot=%ld font=%@ size=%.1f (target=%.1f) width=%.2f asc=%.1f (no matrix)",
             base.fontName ?: @"(nil)", base.pointSize, (long)slot, (long)wslot,
-            baked.fontName ?: @"(nil)", baked.pointSize, targetSize, charWidth,
-            finalFont.fontName ?: @"(nil)", baked.ascender, finalFont.ascender]);
+            baked.fontName ?: @"(nil)", baked.pointSize, targetSize, charWidth, baked.ascender]);
     }
-    return finalFont;
+    return baked;
 }
 
 // ============================================================================
@@ -291,102 +274,40 @@ static UIFont *talltime_fontBySlot(UIFont *base, NSInteger slot, NSInteger wslot
 static void talltime_applyAnimatingLabel(UILabel *l, NSInteger slot, NSInteger wslot,
                                          CGFloat targetSize, CGFloat charWidth) {
     if (!l) return;
-    NSString *text = l.attributedText.length ? l.attributedText.string : l.text;
-    if (!text.length) return;
 
-    UIFont *base = nil;
-    if (l.attributedText.length) {
-        NSDictionary *attrs = [l.attributedText attributesAtIndex:0 effectiveRange:NULL];
-        id f = attrs[NSFontAttributeName];
-        if ([f isKindOfClass:[UIFont class]]) base = f;
+    // v0.0.16 颜色策略：完全不碰颜色。v0.0.13~15 把动态 labelColor resolve 成静态色、
+    // 又清掉整条显示链的 legibility 滤镜，结果数字失去壁纸取色的绿色、整体发灰
+    // （用户："颜色整体上变成灰色了，没有原来的色彩了"）。本版只替换字体，
+    // attributedText 其余属性（动态前景色/阴影/取色）原样保留，交还系统原生机制。
+    NSAttributedString *attr = l.attributedText;
+    if (!attr.length && l.text.length) {
+        // 系统 setText 清空了 attributedText：用当前原生 textColor + font 重建，
+        // 保留动态色对象本身（不 resolve），只让字体走烘焙档位。
+        NSMutableDictionary *a = [NSMutableDictionary dictionary];
+        if (l.font) a[NSFontAttributeName] = l.font;
+        if (l.textColor) a[NSForegroundColorAttributeName] = l.textColor;
+        attr = [[NSAttributedString alloc] initWithString:l.text attributes:a];
     }
-    if (!base) base = l.font;
-    UIFont *finalFont = talltime_fontBySlot(base, slot, wslot, targetSize, charWidth);
-    if (!finalFont) finalFont = base;
-
-    // 前景色：保留原色相（动态 labelColor 会在浅/深壁纸自适应），alpha 强制 1 消除透视。
-    UIColor *fg = l.textColor;
-    if (!fg && l.attributedText.length) {
-        id c = [l.attributedText attributesAtIndex:0 effectiveRange:NULL][NSForegroundColorAttributeName];
-        if ([c isKindOfClass:[UIColor class]]) fg = c;
-    }
-    if (!fg) fg = [UIColor whiteColor];
-    UIColor *opaqueFg = talltime_staticOpaqueColor(fg);
-
-    // v0.0.15 高度锁定：宽度矩阵的 X 缩放会连带改变 CTFont 的 ascent/leading，
-    // 使字形基线上移/下移 → 视觉上"调宽度高度变化"。用纯烘焙字体（不含矩阵）
-    // 的 ascender 与 lineHeight 作基准，通过 baselineOffset + 固定行高把布局
-    // 精确拉回，字形 X 方向照常拉伸，Y 方向纹丝不动。
-    UIFont *plainFont = talltime_bakedFontForSlot(slot, wslot, targetSize);
-    CGFloat baselineOffset = plainFont ? (plainFont.ascender - finalFont.ascender) : 0.0;
-    NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
-    if (plainFont) {
-        para.minimumLineHeight = plainFont.lineHeight;
-        para.maximumLineHeight = plainFont.lineHeight;
+    BOOL changed = NO;
+    NSAttributedString *newAttr = talltime_attributedBySlot(attr, slot, wslot, targetSize, charWidth, &changed);
+    if (changed) {
+        talltime_applyDepth++;
+        l.attributedText = newAttr;   // 只换字体，动态色/阴影/取色属性全部保留
+        talltime_applyDepth--;
     }
 
-    NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
-    attrs[NSFontAttributeName] = finalFont;
-    attrs[NSForegroundColorAttributeName] = opaqueFg;
-    attrs[NSBaselineOffsetAttributeName] = @(baselineOffset);
-    attrs[NSParagraphStyleAttributeName] = para;
-    NSAttributedString *newAttr = [[NSAttributedString alloc] initWithString:text attributes:attrs];
-
-    talltime_applyDepth++;
-    l.attributedText = newAttr;   // 走富文本，CoreText 矩阵保留；不碰 l.font
-    l.textColor = opaqueFg;       // 双保险：textColor 也钉死静态白，杜绝 labelColor 自适应
-    l.alpha = 1.0;
-    l.layer.opacity = 1.0;
-    talltime_applyDepth--;
-
-    // v0.0.15 变灰根治：真正显示层是 _UIAnimatingLabel（CSProminentTimeView）。
-    // v0.0.14 只清了 SBUILegibilityLabel 子树，显示层的 colorFilter 从未清除，
-    // 导致数字压到浅色帽子时被 legibility 引擎染灰。这里清 label 自身 + 父链
-    // （至 CSProminentTimeView）的全部滤镜，并强制合成模式为 normal。
-    UIView *chain = (UIView *)l;
-    NSInteger guard = 0;
-    while (chain && guard++ < 5) {
-        @try {
-            chain.layer.filters = nil;
-            chain.layer.compositingFilter = nil;
-            chain.layer.backgroundFilters = nil;
-            chain.layer.opacity = 1.0;
-        } @catch (NSException *e) {}
-        chain = chain.superview;
-    }
-
-    // 一次性 dump 真正显示链的子视图与滤镜，便于下版定位任何残留变灰来源。
-    if (!talltime_displayDumped) {
-        talltime_displayDumped = YES;
-        UIView *pv = (UIView *)l;
-        NSInteger dg = 0;
-        while (pv && dg++ < 3) {
-            talltime_log([NSString stringWithFormat:
-                @"[TT][DSP] depth=%ld cls=%@ subs=%lu filters=%@ comp=%@ opacity=%.2f",
-                (long)(dg - 1), NSStringFromClass([pv class]),
-                (unsigned long)pv.subviews.count,
-                pv.layer.filters ? @"YES" : @"nil",
-                pv.layer.compositingFilter ?: @"nil", pv.layer.opacity]);
-            for (UIView *skid in pv.subviews) {
-                talltime_log([NSString stringWithFormat:
-                    @"[TT][DSP]   kid=%@ hid=%d filters=%@ comp=%@ frame=%@",
-                    NSStringFromClass([skid class]), skid.hidden,
-                    skid.layer.filters ? @"YES" : @"nil",
-                    skid.layer.compositingFilter ?: @"nil",
-                    NSStringFromCGRect(skid.frame)]);
-            }
-            pv = pv.superview;
-        }
-    }
-
+    // v0.0.16 宽度 transform 统一在 applyToLabel 几何算完后设置（见函数末尾），
+    // 这里不碰 transform —— 否则后续 frame/bounds 写回会被 UIKit 反推。
     if (!talltime_animDumped) {
         talltime_animDumped = YES;
+        NSDictionary *attrs = l.attributedText.length
+            ? [l.attributedText attributesAtIndex:0 effectiveRange:NULL] : nil;
         talltime_log([NSString stringWithFormat:
-            @"[TT][ANIM] font=%@ fg=%@ alpha=%.2f text=%@ bounds=%@ tx=%.2f baseOff=%.1f plainAsc=%.1f finAsc=%.1f",
-            finalFont.fontName ?: @"nil", fg ?: @"nil",
-            [opaqueFg isKindOfClass:[UIColor class]] ? CGColorGetAlpha(opaqueFg.CGColor) : -1,
-            text, NSStringFromCGRect(l.bounds), l.transform.a,
-            baselineOffset, plainFont.ascender, finalFont.ascender]);
+            @"[TT][ANIM] font=%@ fg=%@ textColor=%@ text=%@ bounds=%@ tx=%.2f",
+            ((UIFont *)attrs[NSFontAttributeName]).fontName ?: @"nil",
+            attrs[NSForegroundColorAttributeName] ?: @"nil", l.textColor ?: @"nil",
+            (l.attributedText.length ? l.attributedText.string : l.text),
+            NSStringFromCGRect(l.bounds), l.transform.a]);
     }
 }
 
@@ -606,74 +527,10 @@ static void talltime_dumpLegibilityView(UIView *view) {
 }
 
 // ============================================================================
-// v0.0.13 变灰根治：
-// TallTime(12).log REVEAL 行铁证：
-//   srcColor=<UIDynamicModifiedColor alpha=1 baseColor=UIDynamicCatalogSystemColor
-//             name=labelColor>
-// 这是 iOS 动态系统色 labelColor：它的 RGB 会随「文字背后的局部壁纸明暗」、
-// 由 legibility 引擎实时切换（深林背景偏亮、浅色帽子背景转灰），且
-// colorWithAlphaComponent:1.0 对它【无效】——返回的仍是动态色包装，绘制时
-// 照样按背景 resolve，所以 v0.0.10~v0.0.12 强制不透明后数字压到帽子上仍变灰。
-//
-// 正解：先把动态色按当前 trait resolve 成静态色，再从 CGColor 重建纯静态
-// UIColor（彻底剥离 UIDynamicModifiedColor 的动态解析能力），alpha 锁 1。
-// 这样颜色恒定，不再随壁纸明暗变灰。
-// ============================================================================
-static UIColor *talltime_staticOpaqueColor(UIColor *color) {
-    if (!color) return [UIColor whiteColor];
-    UIColor *resolved = color;
-    if ([color respondsToSelector:@selector(resolvedColorWithTraitCollection:)]) {
-        @try {
-            UITraitCollection *tc = [UITraitCollection currentTraitCollection];
-            UIColor *r = [color resolvedColorWithTraitCollection:tc];
-            if (r) resolved = r;
-        } @catch (NSException *e) {}
-    }
-    CGColorRef cg = resolved.CGColor;
-    UIColor *plain = [UIColor colorWithCGColor:cg];
-    CGFloat r = 0, g = 0, b = 0, a = 0;
-    if ([plain getRed:&r green:&g blue:&b alpha:&a]) {
-        return [UIColor colorWithRed:r green:g blue:b alpha:1.0];
-    }
-    CGFloat w = 0;
-    if ([plain getWhite:&w alpha:&a]) {
-        return [UIColor colorWithWhite:w alpha:1.0];
-    }
-    return [plain colorWithAlphaComponent:1.0];
-}
-
-// 把 attributedString 里所有文字颜色强制为静态不透明色，并移除文字级阴影。
-static NSAttributedString *talltime_opaqueAttributed(NSAttributedString *attr) {
-    if (!attr || attr.length == 0) return attr;
-    NSMutableAttributedString *m = [attr mutableCopy];
-    __block BOOL did = NO;
-    [m enumerateAttribute:NSForegroundColorAttributeName inRange:NSMakeRange(0, m.length) options:0
-               usingBlock:^(id value, NSRange range, BOOL *stop) {
-        if ([value isKindOfClass:[UIColor class]]) {
-            UIColor *opaque = talltime_staticOpaqueColor(value);
-            [m addAttribute:NSForegroundColorAttributeName value:opaque range:range];
-            did = YES;
-        }
-    }];
-    [m removeAttribute:NSShadowAttributeName range:NSMakeRange(0, m.length)];
-    return did ? m : attr;
-}
-
-// v0.0.14 变灰根治：SBUILegibilityView 的 colorFilter 按壁纸明暗给文字分段着色
-// （LEG 日志证实 _usesColorFilters / drawingColor / _updateFilters）。即使把它
-// hidden，layer 上残留的 filters/compositingFilter 仍会让叠在浅色帽子上的字变灰。
-// 递归清掉整棵子树 CALayer 的滤镜，并把 UIView 的 layer 设为不透明。
-static void talltime_clearFilters(UIView *view, NSInteger depth) {
-    if (!view || depth > 5) return;
-    @try {
-        CALayer *ly = view.layer;
-        ly.filters = nil;
-        ly.compositingFilter = nil;
-        ly.backgroundFilters = nil;
-        ly.opacity = 1.0;
-    } @catch (NSException *e) {}
-    for (UIView *kid in view.subviews) talltime_clearFilters(kid, depth + 1);
-}
+// v0.0.16：删除 v0.0.13~15 的静态色钉死（talltime_staticOpaqueColor）、
+// 去阴影（talltime_opaqueAttributed）、清滤镜（talltime_clearFilters）三个函数。
+// 那套方案把系统原生壁纸取色彻底破坏，导致数字失去绿色、整体发灰。
+// 本版保留原生颜色对象，仅藏自绘层消除上下分界线。
 
 // 釜底抽薪：把自绘的 SBUILegibilityView 藏掉，改为显示持有真实文字的 kid0
 // （普通 UILabel，字体已被 v0.0.9 换成烘焙字体），用单层不透明文字绘制，
@@ -697,35 +554,15 @@ static void talltime_flattenLegibility(UIView *label) {
     if (legView && [legView respondsToSelector:@selector(setStrength:)]) {
         @try { ((void (*)(id, SEL, double))objc_msgSend)(legView, @selector(setStrength:), 0.0); } @catch (NSException *e) {}
     }
-    // ①b 外层 SBUILegibilityLabel（非 UILabel）是 UIView，自绘层从它读颜色。
-    // KVC 把所有可能的颜色 ivar 强制不透明，作为文字源方案失败时的兜底。
-    NSArray *colorKeys = @[@"textColor", @"_textColor", @"color", @"_color",
-                           @"foregroundColor", @"_foregroundColor"];
-    for (NSString *key in colorKeys) {
-        @try {
-            id v = [label valueForKey:key];
-            if ([v isKindOfClass:[UIColor class]]) {
-                [label setValue:talltime_staticOpaqueColor(v) forKey:key];
-            }
-        } @catch (NSException *e) {}
-    }
-
-    // ②③ 文字源强制静态不透明、去阴影（v0.0.13：动态 labelColor 会随壁纸变灰，
-    //     colorWithAlphaComponent:1 无效，必须 resolve 后重建纯静态色）。
-    if (textSource) {
-        NSAttributedString *op = talltime_opaqueAttributed(textSource.attributedText);
-        if (op != textSource.attributedText) textSource.attributedText = op;
-        if (textSource.textColor) textSource.textColor = talltime_staticOpaqueColor(textSource.textColor);
-    }
+    // v0.0.16 颜色策略：撤销 v0.0.13~15 的"静态色钉死 + 清滤镜"。
+    // 那套做法把动态 labelColor resolve 成静态白、又清掉 legibility 壁纸取色滤镜，
+    // 结果数字失去原来的绿色、整体发灰（用户："没有原来的色彩了"）。
+    // 本版保留系统原生颜色对象（含壁纸取色能力），只负责藏自绘层消除上下分界线。
 
     // ④ 藏自绘层 + 显示文字源（只在同时找到两层时）
-    // v0.0.13：frame 同步移到 applyToLabel 撑高之后再统一做（见下方
-    // talltime_syncRevealFrame），避免这里拿到系统未撑高的旧 bounds(442) 导致
-    // 高度在 442↔449 之间跳动。这里只负责藏/显 + 幂等标记 + log。
-    // v0.0.14：每帧强制 legView.hidden=YES（系统 layout 会重置），并清滤镜。
+    // frame 同步移到 applyToLabel 撑高之后统一做（talltime_syncRevealFrame）。
+    // 每帧强制 legView.hidden=YES 对抗系统 layout 重置；不再清任何滤镜。
     if (legView && textSource) {
-        // 清掉整棵子树的 colorFilter/compositingFilter —— 变灰的真正来源
-        talltime_clearFilters(label, 0);
         // 打标记，setHidden: hook 会强制此层永远 hidden（对抗系统任意时机重置）
         objc_setAssociatedObject(legView, &kTallTimeLegKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (!legView.hidden) legView.hidden = YES;
@@ -754,16 +591,18 @@ static void talltime_flattenLegibility(UIView *label) {
 // 拿到系统未撑高的 442pt vs 撑高后的 449pt，导致 srcFrame 高度在两者间跳动，
 // 视觉上"调宽度/每次点亮高度都在变"。现在每轮都用最终高度，恒定。
 static void talltime_syncRevealFrame(UIView *label, CGFloat charWidth) {
-    (void)charWidth;  // v0.0.15：宽度已回到字体矩阵，kid0 不再套 transform
     for (UIView *kid in label.subviews) {
         if (![objc_getAssociatedObject(kid, &kTallTimeRevealedKey) boolValue]) continue;
-        // v0.0.15：transform 恒为 Identity。宽度烘进字形（字体矩阵），
-        // 这里只把 kid0 几何同步到 label 最终 bounds，绝不再写 scaleX，
-        // 避免与字体矩阵双重缩放、也避免 frame 外接矩形反推 bounds。
+        // v0.0.16：先复位 transform、用 bounds+center 定好几何（不受 transform 反推），
+        // 最后再写 scaleX。kid0 是被 reveal 的隐藏文字源层 —— 日志 legHidden=1
+        // srcHidden=0 证明它才是实际显示层，宽度必须作用在这里。只缩放 X，高度恒定。
         kid.transform = CGAffineTransformIdentity;
         CGSize s = label.bounds.size;
         kid.bounds = CGRectMake(0, 0, s.width, s.height);
         kid.center = CGPointMake(s.width / 2.0, s.height / 2.0);
+        if (fabs(charWidth - 1.0) > 0.001) {
+            kid.transform = CGAffineTransformMakeScale(charWidth, 1.0);
+        }
     }
 }
 
@@ -799,6 +638,8 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
         systemSize = probeFont.pointSize > 0 ? probeFont.pointSize : 100.0;
         objc_setAssociatedObject(label, &kTallTimeOriginalSizeKey, @(systemSize), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(label, &kTallTimeOriginalOriginYKey, @(label.frame.origin.y),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(label, &kTallTimeOriginalOriginXKey, @(label.frame.origin.x),
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         // 首次命中、字体尚未被替换时 dump 原始分层结构（定位水平分界线根因）
         talltime_dumpStructure(label);
@@ -882,18 +723,28 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     UIView *parent = label.superview;
     if (parent) parent.clipsToBounds = NO;
 
-    // 位置：以首次记录的系统原始 y 为基准 + topOffset（已验证可用，保持不变）。
+    // 位置：x/y 都以首次记录的系统原始值为基准锁定。
+    // v0.0.15 的偏移根因：字形矩阵改了 advance width，系统 layout 按新宽度重新居中，
+    // origin.x 从 38 被推到 -605。v0.0.16 矩阵已去掉，再显式锁回原始 x 双保险。
     // 此时 transform 仍是 identity，frame 是真实 bounds，写 frame 不会被反推。
     CGFloat topOffset = talltime_currentTopOffset();
     NSNumber *savedY = objc_getAssociatedObject(label, &kTallTimeOriginalOriginYKey);
+    NSNumber *savedX = objc_getAssociatedObject(label, &kTallTimeOriginalOriginXKey);
     CGFloat baseY = savedY ? [savedY doubleValue] : label.frame.origin.y;
+    CGFloat baseX = savedX ? [savedX doubleValue] : label.frame.origin.x;
     CGRect nf = label.frame;
+    nf.origin.x = baseX;
     nf.origin.y = baseY + topOffset;
     label.frame = nf;
 
-    // v0.0.8：宽度已烘进字形，这里 transform 保持 identity，绝不再写 scaleX。
-    // 锁屏动画（_UIAnimatingLabel / SBUILegibilityLabel 的 presentation layer）会
-    // 在渲染帧覆盖 view.transform，所以任何 view 级 transform 都不可靠。
+    // v0.0.16 宽度：所有 frame/bounds 几何算完后，最后一步才写 view.transform.scaleX。
+    // transform 只作用于渲染层，不改 advance width/bounds → 不触发 relayout、不偏移、
+    // 高度恒定；作用在 _UIAnimatingLabel / SBUILegibilityLabel 本体（显示层）。
+    CGAffineTransform want = fabs(charWidth - 1.0) > 0.001
+        ? CGAffineTransformMakeScale(charWidth, 1.0) : CGAffineTransformIdentity;
+    if (!CGAffineTransformEqualToTransform(label.transform, want)) {
+        label.transform = want;
+    }
 
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     talltime_log([NSString stringWithFormat:

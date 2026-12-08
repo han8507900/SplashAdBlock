@@ -1,9 +1,17 @@
 #import <UIKit/UIKit.h>
 #import <CoreText/CoreText.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <unistd.h>
 #import <math.h>
+#import <string.h>
 #import "TallTimeConfig.h"
+
+// SpringBoard 私有易读性标签：strength 控制"易读性阴影层"强度，设为 0 可关闭双层着色。
+@interface NSObject (TallTimeLegibility)
+- (void)setStrength:(double)strength;
+- (double)strength;
+@end
 #import "TallTimePrivate.h"
 #import "TallTimePaths.h"
 
@@ -28,8 +36,9 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.9";
+static NSString *const kTallTimeVersion = @"0.0.10";
 static const char kTallTimeMarkedLabelKey = 2;
+static const char kTallTimeRevealedKey = 9;   // kid0 已被我们显示出来（幂等标记）
 static const char kTallTimeOriginalSizeKey = 3;
 static const char kTallTimeOriginalOriginYKey = 4;
 static const NSInteger kTallTimeSlotCount = 17;        // 高度档 0..16 (scale 1..5)
@@ -397,6 +406,165 @@ static void talltime_dumpStructure(UIView *label) {
     }
 }
 
+// ============================================================================
+// v0.0.10 分界线根治（真正画字的层）：
+// TallTime(9).log 铁证：
+//   DUMP1 attrLen=0        → 外层 SBUILegibilityLabel 自己没有文字
+//   DUMP4 kid0=UILabel hidden=1 attrLen=5 → 持有真实文字，但被系统隐藏
+//   DUMP4 kid1=SBUILegibilityView hidden=0 font=- attrLen=-1 → 真正画字的自绘层
+// 之前 v0.0.5~v0.0.9 全在改 font/attributedText，对自绘的 SBUILegibilityView
+// 完全无效；v0.0.9 甚至改的是隐藏的 kid0，屏幕上看不见 → "无任何变化"。
+//
+// 截图现象：上半浅绿半透明、下半深绿实心、水平分界——这是 SBUILegibilityView
+// 的"易读性"(legibility) 机制：按文字所在位置的壁纸明暗，把文字分两段着色 +
+// 半透明叠加保证可读。字体拉高约 4 倍后数字跨过壁纸明暗交界，分界线暴露。
+//
+// 修法（多管齐下，只针对颜色，不碰已经生效的字体/高度/宽度/位置）：
+//   ①SBUILegibilityLabel 的 strength=0 关闭易读性阴影层（双层着色的根源）。
+//   ②遍历整棵子树，把所有 label 的前景色 alpha 强制为 1（消除半透明叠壁纸）。
+//   ③清掉 NSShadowAttributeName（易读性阴影的文字级残留）。
+//   ④一次性 dump SBUILegibilityView 的全部 ivar + 方法，若仍有问题下版精准修。
+// 低耗电：只在命中 label 时同步执行，无定时器/轮询；dump 只跑一次。
+// ============================================================================
+static BOOL talltime_legibilityDumpDone = NO;
+
+static void talltime_dumpLegibilityView(UIView *view) {
+    if (talltime_legibilityDumpDone) return;
+    talltime_legibilityDumpDone = YES;
+
+    Class cls = object_getClass(view);
+    talltime_log([NSString stringWithFormat:@"[TT][LEG] cls=%@ super=%@",
+                  NSStringFromClass(cls),
+                  class_getSuperclass(cls) ? NSStringFromClass(class_getSuperclass(cls)) : @"nil"]);
+
+    // ivar 列表 + 值（UIColor/CGFloat/ BOOL 常见）
+    unsigned int count = 0;
+    Ivar *ivars = class_copyIvarList(cls, &count);
+    for (unsigned int i = 0; i < count && i < 40; i++) {
+        const char *name = ivar_getName(ivars[i]);
+        const char *type = ivar_getTypeEncoding(ivars[i]);
+        NSString *valDesc = @"-";
+        @try {
+            if (type && type[0] == '@') {
+                id v = object_getIvar(view, ivars[i]);
+                if ([v isKindOfClass:[NSString class]]) {
+                    valDesc = [NSString stringWithFormat:@"\"%@\"", [v length] > 30 ? [[v substringToIndex:30] stringByAppendingString:@"..."] : v];
+                } else if ([v isKindOfClass:[UIColor class]]) {
+                    CGFloat r=0,g=0,b=0,a=0;
+                    [(UIColor *)v getRed:&r green:&g blue:&b alpha:&a];
+                    valDesc = [NSString stringWithFormat:@"UIColor(%.2f,%.2f,%.2f,%.2f)", r,g,b,a];
+                } else if (v) {
+                    valDesc = NSStringFromClass([v class]);
+                }
+            } else if (type && (type[0] == 'd' || type[0] == 'f')) {
+                // 基本数值 ivar：用 offset + memcpy 读取，避免 object_getIvar 误用。
+                void *base = (__bridge void *)view;
+                double d = 0.0;
+                memcpy(&d, base + ivar_getOffset(ivars[i]), sizeof(double));
+                valDesc = [NSString stringWithFormat:@"%.3f", d];
+            }
+        } @catch (NSException *e) { valDesc = @"EXC"; }
+        talltime_log([NSString stringWithFormat:@"[TT][LEG] ivar %s : %s = %@", name, type ?: "?", valDesc]);
+    }
+    if (ivars) free(ivars);
+
+    // 方法列表（找绘制/着色入口，供下版精准 hook）
+    unsigned int mcount = 0;
+    Method *methods = class_copyMethodList(cls, &mcount);
+    NSMutableString *names = [NSMutableString string];
+    for (unsigned int i = 0; i < mcount && i < 60; i++) {
+        [names appendFormat:@"%s ", sel_getName(method_getName(methods[i]))];
+    }
+    if (methods) free(methods);
+    talltime_log([NSString stringWithFormat:@"[TT][LEG] methods=%@", names]);
+}
+
+// 把 attributedString 里所有文字颜色的 alpha 强制为 1，并移除文字级阴影。
+static NSAttributedString *talltime_opaqueAttributed(NSAttributedString *attr) {
+    if (!attr || attr.length == 0) return attr;
+    NSMutableAttributedString *m = [attr mutableCopy];
+    __block BOOL did = NO;
+    [m enumerateAttribute:NSForegroundColorAttributeName inRange:NSMakeRange(0, m.length) options:0
+               usingBlock:^(id value, NSRange range, BOOL *stop) {
+        if ([value isKindOfClass:[UIColor class]]) {
+            UIColor *opaque = [value colorWithAlphaComponent:1.0];
+            [m addAttribute:NSForegroundColorAttributeName value:opaque range:range];
+            did = YES;
+        }
+    }];
+    [m removeAttribute:NSShadowAttributeName range:NSMakeRange(0, m.length)];
+    return did ? m : attr;
+}
+
+// 釜底抽薪：把自绘的 SBUILegibilityView 藏掉，改为显示持有真实文字的 kid0
+// （普通 UILabel，字体已被 v0.0.9 换成烘焙字体），用单层不透明文字绘制，
+// 彻底绕开易读性双层着色体系——这是分界线唯一根治方式。
+static void talltime_flattenLegibility(UIView *label) {
+    UIView *legView = nil;
+    UILabel *textSource = nil;
+    for (UIView *kid in label.subviews) {
+        NSString *cls = NSStringFromClass([kid class]) ?: @"";
+        if ([cls isEqualToString:@"SBUILegibilityView"]) legView = kid;
+        // kid0：持有真实文字的隐藏 UILabel（attrLen>0）
+        if ([kid isKindOfClass:[UILabel class]] && ((UILabel *)kid).attributedText.length) {
+            textSource = (UILabel *)kid;
+        }
+    }
+
+    // ① 关闭易读性阴影层
+    if ([label respondsToSelector:@selector(setStrength:)]) {
+        @try { ((void (*)(id, SEL, double))objc_msgSend)(label, @selector(setStrength:), 0.0); } @catch (NSException *e) {}
+    }
+    if (legView && [legView respondsToSelector:@selector(setStrength:)]) {
+        @try { ((void (*)(id, SEL, double))objc_msgSend)(legView, @selector(setStrength:), 0.0); } @catch (NSException *e) {}
+    }
+    // ①b 外层 SBUILegibilityLabel（非 UILabel）是 UIView，自绘层从它读颜色。
+    // KVC 把所有可能的颜色 ivar 强制不透明，作为文字源方案失败时的兜底。
+    NSArray *colorKeys = @[@"textColor", @"_textColor", @"color", @"_color",
+                           @"foregroundColor", @"_foregroundColor"];
+    for (NSString *key in colorKeys) {
+        @try {
+            id v = [label valueForKey:key];
+            if ([v isKindOfClass:[UIColor class]]) {
+                [label setValue:[v colorWithAlphaComponent:1.0] forKey:key];
+            }
+        } @catch (NSException *e) {}
+    }
+
+    // ②③ 文字源强制不透明、去阴影
+    if (textSource) {
+        NSAttributedString *op = talltime_opaqueAttributed(textSource.attributedText);
+        if (op != textSource.attributedText) textSource.attributedText = op;
+        if (textSource.textColor) textSource.textColor = [textSource.textColor colorWithAlphaComponent:1.0];
+    }
+
+    // ④ 藏自绘层 + 显示文字源（只在同时找到两层时）
+    if (legView && textSource) {
+        legView.hidden = YES;
+        if (textSource.hidden || !textSource.alpha) {
+            textSource.hidden = NO;
+            textSource.alpha = 1.0;
+        }
+        // 文字源撑满外层 bounds：每轮同步，始终跟随 label 的最新尺寸。
+        // 用幂等标记避免重复 log，但 frame 每轮都对齐（外层 frame 会被本函数后续撑高）。
+        BOOL firstReveal = ![objc_getAssociatedObject(textSource, &kTallTimeRevealedKey) boolValue];
+        if (firstReveal) {
+            objc_setAssociatedObject(textSource, &kTallTimeRevealedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        CGRect desired = label.bounds;
+        if (!CGRectEqualToRect(textSource.frame, desired)) textSource.frame = desired;
+        textSource.clipsToBounds = NO;
+        talltime_log([NSString stringWithFormat:
+            @"[TT][REVEAL] legHidden=%d srcClass=%@ srcHidden=%d srcFrame=%@ srcColor=%@ attrLen=%lu",
+            legView.hidden, NSStringFromClass([textSource class]), textSource.hidden,
+            NSStringFromCGRect(textSource.frame), textSource.textColor ?: @"nil",
+            (unsigned long)textSource.attributedText.length]);
+    }
+
+    // ⑤ 一次性 dump 自绘层结构，便于下版若仍有残留时精准 hook
+    if (legView) talltime_dumpLegibilityView(legView);
+}
+
 // 核心：把目标 label 的字体替换为当前高度/粗度档位的烘焙字体
 static void talltime_applyToLabel(UIView *label, NSString *where) {
     if (!label || talltime_applyDepth > 0) return;
@@ -475,6 +643,10 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     // v0.0.9：统一整棵子视图树的字体（含 SBUILegibilityLabel 内部隐藏的 kid0 测量标签
     // 和 SBUILegibilityView 内的绘制层），消除因两层字体不一致导致的水平分界线。
     talltime_unifyChildFonts(label, slot, wslot, targetSize, charWidth, 0);
+
+    // v0.0.10：关闭真正画字层(SBUILegibilityView)的易读性双层着色 + 强制文字不透明。
+    // 这是分界线（上浅下深）的真正根源，字体层面的修改对它无效。
+    talltime_flattenLegibility(label);
 
     // 系统 layout 把 label frame 锁在固定值，字形放大后超出 bounds 不绘制。
     // 在 %orig 之后按字体真实 lineHeight 撑大 frame；改 frame 不触发 layoutSubviews。

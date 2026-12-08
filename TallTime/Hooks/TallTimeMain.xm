@@ -281,6 +281,11 @@ static void talltime_applyHGHTToLabel(UIView *label, NSString *where) {
 
     talltime_applyDepth--;
 
+    // 字体 HGHT 变大后 glyph 可能超出 label bounds，允许溢出避免被裁剪
+    label.clipsToBounds = NO;
+    UIView *parent = label.superview;
+    if (parent) parent.clipsToBounds = NO;
+
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     talltime_log([NSString stringWithFormat:
         @"[TT][HGHT] label=%@ hght=%.0f scale=%.2f frame=%@ via=%@",

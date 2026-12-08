@@ -28,7 +28,7 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.6";
+static NSString *const kTallTimeVersion = @"0.0.7";
 static const char kTallTimeOriginalTransformKey = 1;
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeOriginalSizeKey = 3;
@@ -342,13 +342,12 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     }
     CGFloat targetSize = systemSize * kTallTimeFontScale;
 
-    // 清掉 v0.0.1 遗留的 scaleY transform
-    NSValue *old = objc_getAssociatedObject(label, &kTallTimeOriginalTransformKey);
-    if (!old && !CGAffineTransformIsIdentity(label.transform)) {
+    // 每轮先把 transform 复位为 identity。
+    // 关键：后续所有 frame/bounds 操作必须在 identity 下完成，否则 UIKit 会把
+    // frame 当作"transform 后的外接矩形"反推 bounds，导致宽度被稀释、高度被拉低
+    // （v0.0.6 宽度滑块的 bug 根因）。复位后本轮末尾再一次性写入目标 transform。
+    if (!CGAffineTransformIsIdentity(label.transform)) {
         label.transform = CGAffineTransformIdentity;
-        objc_setAssociatedObject(label, &kTallTimeOriginalTransformKey,
-            [NSValue valueWithCGAffineTransform:CGAffineTransformIdentity],
-            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
     talltime_applyDepth++;
@@ -399,22 +398,27 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     UIView *parent = label.superview;
     if (parent) parent.clipsToBounds = NO;
 
-    // 宽度：横向 transform.scaleX（只改宽度不动高度）。每次从 identity 重建，避免累加。
-    // 位置：以首次记录的系统原始 y 为基准 + topOffset，避免 layout 反复触发累加。
-    CGFloat charWidth = talltime_currentCharWidth();
+    // 位置：以首次记录的系统原始 y 为基准 + topOffset（已验证可用，保持不变）。
+    // 此时 transform 仍是 identity，frame 是真实 bounds，写 frame 不会被反推。
     CGFloat topOffset = talltime_currentTopOffset();
-    label.transform = CGAffineTransformMakeScale(charWidth, 1.0);
     NSNumber *savedY = objc_getAssociatedObject(label, &kTallTimeOriginalOriginYKey);
     CGFloat baseY = savedY ? [savedY doubleValue] : label.frame.origin.y;
     CGRect nf = label.frame;
     nf.origin.y = baseY + topOffset;
     label.frame = nf;
 
+    // 宽度：transform.scaleX 放到最后一步，设完绝不再读写 frame。
+    // v0.0.6 bug：先设 scaleX 再读写 frame.origin.y —— transform 非 identity 时
+    // UIKit 把 frame 当外接矩形，写回被反推成 bounds，scaleX 被稀释(宽度没变)、
+    // 高度被拉低。现在 scaleX 是最后一步，宽度/高度都稳定。
+    CGFloat charWidth = talltime_currentCharWidth();
+    label.transform = CGAffineTransformMakeScale(charWidth, 1.0);
+
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     talltime_log([NSString stringWithFormat:
-        @"[TT][SLOT] label=%@ slot=%ld wslot=%ld scale=%.2f weight=%.2f width=%.2f top=%.0f frame=%@ via=%@",
+        @"[TT][SLOT] label=%@ slot=%ld wslot=%ld scale=%.2f weight=%.2f width=%.2f top=%.0f tx=%.2f bounds=%@ frame=%@ via=%@",
         NSStringFromClass([label class]), (long)slot, (long)wslot, scale, weight, charWidth, topOffset,
-        NSStringFromCGRect(label.frame), where]);
+        label.transform.a, NSStringFromCGRect(label.bounds), NSStringFromCGRect(label.frame), where]);
 }
 
 static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString *where) {

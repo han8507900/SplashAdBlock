@@ -40,12 +40,13 @@
 //         事件里同步应用；日志封顶 200 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.26";
+static NSString *const kTallTimeVersion = @"0.0.27";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeScaledKey = 13;    // v0.0.23: this label gets our scaleX (width slider)
 static const char kTallTimeOriginalSizeKey = 3;
 static const char kTallTimeOriginalOriginYKey = 4;
 static const char kTallTimeLockedCenterXKey = 12;   // v0.0.17：锁定水平中心（与文字宽度无关）
+static const char kTallTimeVibBaseKey = 14;         // v0.0.27：磨砂合成层的原生 frame（扩展基准）
 static const NSInteger kTallTimeSlotCount = 17;        // 高度档 0..16 (scale 1..5)
 static const NSInteger kTallTimeWeightSlotCount = 5;   // 粗度档 0..4 (weight 1..5)
 // 字号放大倍率：撑大 label frame 突破系统 119pt 裁剪。字形宽度由 HGHT 轴决定
@@ -53,6 +54,7 @@ static const NSInteger kTallTimeWeightSlotCount = 5;   // 粗度档 0..4 (weight
 static const CGFloat kTallTimeFontScale = 1.35;
 
 static NSInteger talltime_applyDepth = 0;
+static __weak UILabel *talltime_vibOwner = nil;   // v0.0.27：这条时间链对应的 label（weak）
 static NSInteger talltime_chainHits = 0;      // v0.0.26：兜底计数（窗口迟迟不出现时强制 dump）
 static BOOL talltime_dumpedAnim = NO;         // _UIAnimatingLabel 已 dump
 static BOOL talltime_dumpedLeg = NO;          // SBUILegibilityLabel 已 dump
@@ -578,6 +580,118 @@ static void talltime_dumpChain(UIView *label) {
     }
 }
 
+// ============================================================================
+// v0.0.27 分界线根治（纯几何，不碰颜色）
+//
+// TallTime(18).log 把那条线定死在了某一层上：
+//   [TT][CHAIN] ^1 CSProminentTimeView    高 119     ← 系统原生时间框高度
+//   [TT][CHAIN] ^2 UIView(alpha=0)        高 251
+//   [TT][CHAIN] ^3 BSUIVibrancyEffectView 高 251     ← 磨砂/易读性合成层
+// 当时整条日期视图在 y=-852.67（转场中），换算回正常位置后这一层的底边 =
+// 322.00pt，与用用户截图逐像素量出的 320~323pt 完全一致。
+//
+// 也就是说：系统只给时间准备了 251pt 高的磨砂合成区（119pt 时间框 + 上 24.67
+// + 下 107.33 的余量）。我们把字形撑到 496pt 后，322pt 以下的墨迹落在合成区
+// 之外，系统不再给它做磨砂，只剩裸字 —— 看起来就是"下半截发灰"。
+// 这个边界只跟系统布局有关、与壁纸无关，所以换任何壁纸线的位置都不动；
+// 而高度调小、字形不越过它时一切正常。这就是那条线的全部真相。
+//
+// 修法：把这一层的 frame 扩到覆盖整块文字（与原 frame 取并集 —— 原生状态
+// 下并集等于原 frame，等于完全不动）。不改任何颜色、不新增任何图层。
+// ============================================================================
+static UIView *talltime_vibrancyHost(UIView *label) {
+    UIView *v = label.superview;
+    NSInteger guard = 0;
+    while (v && guard++ < 8) {
+        if ([NSStringFromClass([v class]) isEqualToString:@"BSUIVibrancyEffectView"]) return v;
+        v = v.superview;
+    }
+    return nil;
+}
+
+static void talltime_expandVibrancy(UIView *label) {
+    if (!label) return;
+    UIView *v = talltime_vibrancyHost(label);
+    UIView *host = v.superview;
+    if (!v || !host) return;
+
+    // 系统原生 frame 只在第一次见到时记录一次；之后无论系统怎么重置都以此为基准，
+    // 保证"原生状态 = 完全不动"，不会因为反复扩展而越撑越大。
+    NSValue *saved = objc_getAssociatedObject(v, &kTallTimeVibBaseKey);
+    CGRect base;
+    if (!saved) {
+        base = v.frame;
+        if (base.size.height < 1.0) return;   // 还没布局好，等下一次
+        objc_setAssociatedObject(v, &kTallTimeVibBaseKey, [NSValue valueWithCGRect:base],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else {
+        base = [saved CGRectValue];
+    }
+
+    // 记下"这一层属于哪个 label"，供 layoutSubviews 兜底重刷时用（weak，不会吊住对象）
+    if (label.window) talltime_vibOwner = (UILabel *)label;
+
+    // label 在这一层父视图坐标系里的视觉矩形（含我们的 scaleX，横向也一起覆盖）
+    CGRect lr = [label convertRect:label.bounds toView:host];
+    if (CGRectIsNull(lr) || CGRectIsEmpty(lr)) return;
+    if (!isfinite(lr.origin.y) || !isfinite(lr.size.height)) return;
+
+    CGFloat top = MIN(CGRectGetMinY(base), CGRectGetMinY(lr));
+    CGFloat bottom = MAX(CGRectGetMaxY(base), CGRectGetMaxY(lr));
+    if (bottom - top <= base.size.height + 0.01) return;   // 已完全覆盖 → 一个字节都不写
+
+    CGRect target = CGRectMake(base.origin.x, top, base.size.width, bottom - top);
+    if (CGRectEqualToRect(v.frame, target)) return;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [CATransaction setAnimationDuration:0];
+    @try {
+        v.frame = target;
+    } @finally {
+        [CATransaction commit];
+    }
+
+    static NSInteger vibLogBudget = 8;
+    if (vibLogBudget > 0) {
+        vibLogBudget--;
+        talltime_log([NSString stringWithFormat:
+            @"[TT][VIB] %@ base=%@ label=%@ -> frame=%@ (need %.0f)",
+            NSStringFromClass([v class]), NSStringFromCGRect(base), NSStringFromCGRect(lr),
+            NSStringFromCGRect(v.frame), bottom - top]);
+    }
+}
+
+// 系统在 layoutSubviews 里会把这一层的 frame 设回原生尺寸，必须在其后补回来。
+// 手动 hook（类名可能不存在，所以先判空，绝不用 %hook 硬绑私有类）。
+// 归属判断不依赖单一全局变量：先看 quick path，不匹配就在自己的子树里找被标记的 label，
+// 这样"时间数字"和"日期 label"两条链各自的磨砂层都不会互相盖掉对方的兜底。
+static IMP talltime_origVibLayout = NULL;
+
+static UILabel *talltime_findMarkedLabel(UIView *v, NSInteger depth) {
+    if (!v || depth > 5) return nil;
+    if ([v isKindOfClass:[UILabel class]] &&
+        [objc_getAssociatedObject(v, &kTallTimeMarkedLabelKey) boolValue]) {
+        return (UILabel *)v;
+    }
+    for (UIView *sv in v.subviews) {
+        UILabel *r = talltime_findMarkedLabel(sv, depth + 1);
+        if (r) return r;
+    }
+    return nil;
+}
+
+static void talltime_vibLayoutSubviews(UIView *self, SEL _cmd) {
+    if (talltime_origVibLayout) ((void (*)(id, SEL))talltime_origVibLayout)(self, _cmd);
+    UILabel *owner = talltime_vibOwner;
+    if (owner && talltime_vibrancyHost(owner) == self) {
+        talltime_expandVibrancy(owner);
+        return;
+    }
+    UILabel *l = talltime_findMarkedLabel(self, 0);
+    if (l) talltime_expandVibrancy(l);
+}
+
 // 核心：把目标 label 的字体替换为当前高度/粗度档位的烘焙字体
 static void talltime_applyToLabel(UIView *label, NSString *where) {
     if (!label || talltime_applyDepth > 0) return;
@@ -744,17 +858,25 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [CATransaction commit];
 
+    // v0.0.27：几何全部落定后，把包住这块时间的磨砂合成层撑到覆盖整块文字。
+    // 这一步纯改 frame，若不撑，超出 322pt 的墨迹就没有磨砂 → 下半截发灰。
+    talltime_expandVibrancy(label);
+
     // v0.0.26：只在"真在屏上、已经撑高"时 dump，否则拿到的是离屏 demo 实例（子视图全 0）。
-    // 两条链各打一次（内部按类去重）；若窗口迟迟不出现，兜底第 12 次命中强制打一次。
     if (talltime_chainHits < 40) talltime_chainHits++;
     BOOL onScreen = (label.window != nil) && (label.bounds.size.height > 200.0);
     if (onScreen || talltime_chainHits == 12) {
         talltime_dumpChain(label);
     }
-    talltime_log([NSString stringWithFormat:
-        @"[TT][SLOT] label=%@ slot=%ld wslot=%ld scale=%.2f weight=%.2f width=%.2f top=%.0f tx=%.2f bounds=%@ frame=%@ via=%@",
-        NSStringFromClass([label class]), (long)slot, (long)wslot, scale, weight, charWidth, topOffset,
-        label.transform.a, NSStringFromCGRect(label.bounds), NSStringFromCGRect(label.frame), where]);
+    // v0.0.27：SLOT 是刷屏源（一次 layout 好几行），限流到 10 行只做过程留证。
+    static NSInteger slotLogBudget = 10;
+    if (slotLogBudget > 0) {
+        slotLogBudget--;
+        talltime_log([NSString stringWithFormat:
+            @"[TT][SLOT] label=%@ slot=%ld wslot=%ld scale=%.2f weight=%.2f width=%.2f top=%.0f tx=%.2f bounds=%@ frame=%@ via=%@",
+            NSStringFromClass([label class]), (long)slot, (long)wslot, scale, weight, charWidth, topOffset,
+            label.transform.a, NSStringFromCGRect(label.bounds), NSStringFromCGRect(label.frame), where]);
+    }
 }
 
 static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString *where) {
@@ -874,12 +996,25 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
     @autoreleasepool {
         [TallTimeConfig talltime_shared];
         talltime_registerBakedFonts();
+
+        // v0.0.27：磨砂合成层（BSUIVibrancyEffectView）的 layoutSubviews 兜底。
+        // 系统会在自己布局时把这一层设回原生 251pt，我们必须在它之后补回扩展。
+        // 手动 hook：类/方法不存在时安静跳过，绝不让私有类缺失把 SpringBoard 带崩。
+        Class vibCls = objc_getClass("BSUIVibrancyEffectView");
+        if (vibCls) {
+            Method vm = class_getInstanceMethod(vibCls, @selector(layoutSubviews));
+            if (vm) {
+                talltime_origVibLayout = method_setImplementation(vm, (IMP)talltime_vibLayoutSubviews);
+            }
+        }
+
         talltime_log([NSString stringWithFormat:
-            @"=== TallTime v%@ ctor pid=%d enabled=%d scale=%.2f slot=%ld weight=%.2f wslot=%ld width=%.2f top=%.0f ===",
+            @"=== TallTime v%@ ctor pid=%d enabled=%d scale=%.2f slot=%ld weight=%.2f wslot=%ld width=%.2f top=%.0f vibHook=%d ===",
             kTallTimeVersion, getpid(),
             [[TallTimeConfig talltime_shared] talltime_isEnabled],
             talltime_currentScale(), (long)talltime_slotForScale(talltime_currentScale()),
             talltime_currentWeight(), (long)talltime_weightSlot(talltime_currentWeight()),
-            talltime_currentCharWidth(), talltime_currentTopOffset()]);
+            talltime_currentCharWidth(), talltime_currentTopOffset(),
+            talltime_origVibLayout ? 1 : 0]);
     }
 }

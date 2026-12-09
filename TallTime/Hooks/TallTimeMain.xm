@@ -6,6 +6,7 @@
 #import <unistd.h>
 #import <math.h>
 #import <string.h>
+#import <stdlib.h>
 #import "TallTimeConfig.h"
 
 #import "TallTimePrivate.h"
@@ -40,7 +41,7 @@
 //         事件里同步应用；日志封顶 200 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.29";
+static NSString *const kTallTimeVersion = @"0.0.30";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeScaledKey = 13;    // v0.0.23: this label gets our scaleX (width slider)
 static const char kTallTimeOriginalSizeKey = 3;
@@ -59,6 +60,7 @@ static BOOL talltime_vibBusy = NO;                // v0.0.28：扩磨砂层时�
 static NSInteger talltime_vibWrites = 0;          // v0.0.29：累计写入数（仅诊断，不参与熔断）
 static double talltime_vibFuseWin = 0;            // v0.0.29：限流时间窗起点（CACurrentMediaTime）
 static NSInteger talltime_vibFuseCnt = 0;         // v0.0.29：当前时间窗内写入次数
+static const char *talltime_vibSrc = "vib";        // v0.0.30：诊断——本次扩展由谁触发
 static NSInteger talltime_chainHits = 0;      // v0.0.26：兜底计数（窗口迟迟不出现时强制 dump）
 static BOOL talltime_dumpedAnim = NO;         // _UIAnimatingLabel 已 dump
 static BOOL talltime_dumpedLeg = NO;          // SBUILegibilityLabel 已 dump
@@ -626,7 +628,9 @@ static void talltime_expandVibrancy(UIView *label) {
     // 保险丝（v0.0.29 改法）：系统每次布局都会把这一层重置回原生高度，我们必须跟着补回来，
     // 所以"写入次数"正常就会一直涨 —— v0.0.28 用绝对上限 400 会在几十次亮屏后被永久熔断，
     // 之后分界线又悄悄回来。真正的病态情形是"每秒成百上千次"，因此改成时间窗限流：
-    // 同一秒内超过 30 次就本秒停手，下一秒自动恢复；正常使用永远碰不到，真死循环也拦得住。
+    // 同一秒内超过 120 次就本秒停手，下一秒自动恢复；正常使用永远碰不到，真死循环也拦得住。
+    // v0.0.30：兜底点从"磨砂层自己的 layoutSubviews"上移到 CSProminentDisplayView 之后，
+    // 转场期间可能每帧都要补一次，所以上限从 30 提到 120（60fps 下仍有一倍余量）。
     UIView *v = talltime_vibrancyHost(label);
     UIView *host = v.superview;
     if (!v || !host) return;
@@ -665,7 +669,7 @@ static void talltime_expandVibrancy(UIView *label) {
         talltime_vibFuseWin = vibNow;
         talltime_vibFuseCnt = 0;
     }
-    if (talltime_vibFuseCnt >= 30) return;
+    if (talltime_vibFuseCnt >= 120) return;
     talltime_vibFuseCnt++;
 
     talltime_vibBusy = YES;
@@ -680,13 +684,13 @@ static void talltime_expandVibrancy(UIView *label) {
         talltime_vibBusy = NO;
     }
 
-    static NSInteger vibLogBudget = 8;
+    static NSInteger vibLogBudget = 40;
     if (vibLogBudget > 0) {
         vibLogBudget--;
         talltime_log([NSString stringWithFormat:
-            @"[TT][VIB] %@ base=%@ label=%@ -> frame=%@ (top locked, h %.0f)",
-            NSStringFromClass([v class]), NSStringFromCGRect(base), NSStringFromCGRect(lr),
-            NSStringFromCGRect(v.frame), need]);
+            @"[TT][VIB] src=%s v=%p base=%@ label=%@ -> frame=%@ (top locked, h %.0f, writes=%ld)",
+            talltime_vibSrc, v, NSStringFromCGRect(base), NSStringFromCGRect(lr),
+            NSStringFromCGRect(v.frame), need, (long)talltime_vibWrites]);
     }
 }
 
@@ -707,6 +711,35 @@ static UILabel *talltime_findAnimatingLabel(UIView *v, NSInteger depth) {
     return nil;
 }
 
+// v0.0.30：只认"已经在窗口里"的那个 _UIAnimatingLabel。
+// 离屏测量实例（海报编辑、预排版）也带这个类名，拿它算出来的矩形会把磨砂层扩错。
+static UILabel *talltime_findOnscreenAnimatingLabel(UIView *v, NSInteger depth) {
+    if (!v || depth > 8) return nil;
+    if ([NSStringFromClass([v class]) isEqualToString:@"_UIAnimatingLabel"] &&
+        v.window != nil) return (UILabel *)v;
+    for (UIView *sv in v.subviews) {
+        UILabel *r = talltime_findOnscreenAnimatingLabel(sv, depth + 1);
+        if (r) return r;
+    }
+    return nil;
+}
+
+// v0.0.30：把兜底点抬到时间区域的根视图（CSProminentDisplayView）之后。
+// 前两版只挂 BSUIVibrancyEffectView 自己的 layoutSubviews —— 系统在某些路径下
+// 直接给它设 frame / 改 layer，并不触发它自己的 layoutSubviews，那一次扩展就丢了，
+// 表现正是"解锁后线回来，再锁一次又没了"（时序竞争）。
+// 时间区域每次真正布局结束都必然走到这里，在这里收敛一次就不可能漏。
+static IMP talltime_origDisplayLayout = NULL;
+
+static void talltime_displayLayoutSubviews(UIView *self, SEL _cmd) {
+    if (talltime_origDisplayLayout) ((void (*)(id, SEL))talltime_origDisplayLayout)(self, _cmd);
+    UILabel *l = talltime_findOnscreenAnimatingLabel(self, 0);
+    if (l) {
+        talltime_vibSrc = "display";
+        talltime_expandVibrancy(l);
+    }
+}
+
 static void talltime_vibLayoutSubviews(UIView *self, SEL _cmd) {
     if (talltime_origVibLayout) ((void (*)(id, SEL))talltime_origVibLayout)(self, _cmd);
     // 只认"真正显示时间的那条链"。三条链（时间数字 / 日期 label / 内部测量 label）
@@ -716,7 +749,10 @@ static void talltime_vibLayoutSubviews(UIView *self, SEL _cmd) {
         UILabel *owner = talltime_vibOwner;
         if (owner && talltime_vibrancyHost(owner) == self) l = owner;
     }
-    if (l) talltime_expandVibrancy(l);
+    if (l) {
+        talltime_vibSrc = "vib";
+        talltime_expandVibrancy(l);
+    }
 }
 
 // 核心：把目标 label 的字体替换为当前高度/粗度档位的烘焙字体
@@ -888,6 +924,7 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     // v0.0.28：几何全部落定后，把包住这块时间的磨砂合成层往下扩到覆盖整块文字。
     // 只按 _UIAnimatingLabel（真正显示时间的那条链）算，避免三条链轮流把高度改成不同值。
     if ([NSStringFromClass([label class]) isEqualToString:@"_UIAnimatingLabel"]) {
+        talltime_vibSrc = "apply";
         talltime_expandVibrancy(label);
     }
 
@@ -1029,11 +1066,52 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
         // v0.0.27：磨砂合成层（BSUIVibrancyEffectView）的 layoutSubviews 兜底。
         // 系统会在自己布局时把这一层设回原生 251pt，我们必须在它之后补回扩展。
         // 手动 hook：类/方法不存在时安静跳过，绝不让私有类缺失把 SpringBoard 带崩。
+        // v0.0.30：两处 hook 都用同一条安全路径 —— 只有确认 layoutSubviews 是"这个类
+        // 自己实现的"才直接换实现；若它只是从父类继承来的，就 class_addMethod 给子类加一个
+        // 专属实现（转发父类 IMP）。否则 method_setImplementation 会改到父类（甚至 UIView）
+        // 的实现，波及全系统所有视图布局。
         Class vibCls = objc_getClass("BSUIVibrancyEffectView");
         if (vibCls) {
-            Method vm = class_getInstanceMethod(vibCls, @selector(layoutSubviews));
-            if (vm) {
-                talltime_origVibLayout = method_setImplementation(vm, (IMP)talltime_vibLayoutSubviews);
+            SEL sel = @selector(layoutSubviews);
+            Method m = class_getInstanceMethod(vibCls, sel);
+            if (m) {
+                BOOL own = NO;
+                unsigned int cnt = 0;
+                Method *list = class_copyMethodList(vibCls, &cnt);
+                for (unsigned int i = 0; i < cnt; i++) {
+                    if (method_getName(list[i]) == sel) {
+                        talltime_origVibLayout = method_setImplementation(list[i], (IMP)talltime_vibLayoutSubviews);
+                        own = YES; break;
+                    }
+                }
+                if (list) free(list);
+                if (!own) {
+                    talltime_origVibLayout = method_getImplementation(m);
+                    class_addMethod(vibCls, sel, (IMP)talltime_vibLayoutSubviews, method_getTypeEncoding(m));
+                }
+            }
+        }
+
+        // v0.0.30：时间区域根视图的兜底（解锁/锁屏转场结束时收敛一次扩展）。
+        Class dispCls = objc_getClass("CSProminentDisplayView");
+        if (dispCls) {
+            SEL sel = @selector(layoutSubviews);
+            Method m = class_getInstanceMethod(dispCls, sel);
+            if (m) {
+                BOOL own = NO;
+                unsigned int cnt = 0;
+                Method *list = class_copyMethodList(dispCls, &cnt);
+                for (unsigned int i = 0; i < cnt; i++) {
+                    if (method_getName(list[i]) == sel) {
+                        talltime_origDisplayLayout = method_setImplementation(list[i], (IMP)talltime_displayLayoutSubviews);
+                        own = YES; break;
+                    }
+                }
+                if (list) free(list);
+                if (!own) {
+                    talltime_origDisplayLayout = method_getImplementation(m);
+                    class_addMethod(dispCls, sel, (IMP)talltime_displayLayoutSubviews, method_getTypeEncoding(m));
+                }
             }
         }
 
@@ -1044,6 +1122,6 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
             talltime_currentScale(), (long)talltime_slotForScale(talltime_currentScale()),
             talltime_currentWeight(), (long)talltime_weightSlot(talltime_currentWeight()),
             talltime_currentCharWidth(), talltime_currentTopOffset(),
-            talltime_origVibLayout ? 1 : 0]);
+            (talltime_origVibLayout ? 1 : 0) + (talltime_origDisplayLayout ? 10 : 0)]);
     }
 }

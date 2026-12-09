@@ -36,7 +36,7 @@
 //         事件里同步应用；日志封顶 120 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.21";
+static NSString *const kTallTimeVersion = @"0.0.22";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeRevealedKey = 9;   // kid0 已被我们显示出来（幂等标记）
 static const char kTallTimeAnimKey = 10;      // _UIAnimatingLabel 已标记（真正显示层）
@@ -314,6 +314,25 @@ static UIFont *talltime_fontBySlot(UIFont *base, NSInteger slot, NSInteger wslot
 //     没有第二份文字可叠，也就不会再有重影、冲淡、上下分界。
 //     （自绘层没就绪时不动系统文字，宁可先让系统正常显示，绝不让时间消失。）
 static __weak UILabel *talltime_liveOverlay = nil;
+// v0.0.22：最近一次被 reveal 出来的"真实文字源"（SBUILegibilityLabel 的 kid0）。
+// TallTime(3).log 的 [TT][OVL] rect y=-823.96 证明：把 _UIAnimatingLabel 当自绘层参照系
+// 是错的 —— 那个实例的 convertRect 落在屏幕上方 824pt，自绘层挂过去自然看不见。
+// 而屏幕上的数字一直是 kid0 这条链画出来的（它的 bounds 496 高、不裁剪，巨型字形能完整
+// 显示）。所以自绘层必须以"屏幕内那条链"为锚点。
+static __weak UILabel *talltime_visibleSrc = nil;
+
+// 矩形是否真的在屏幕内（面积占比 > 35%），用来否决离屏实例。
+static BOOL talltime_rectOnScreen(CGRect r, UIWindow *win) {
+    if (!win) return NO;
+    if (r.size.width < 20.0 || r.size.height < 20.0) return NO;
+    if (!isfinite(r.origin.x) || !isfinite(r.origin.y)) return NO;
+    CGRect inter = CGRectIntersection(r, win.bounds);
+    if (CGRectIsNull(inter) || CGRectIsEmpty(inter)) return NO;
+    CGFloat area = r.size.width * r.size.height;
+    CGFloat ia = inter.size.width * inter.size.height;
+    if (area <= 0.0) return NO;
+    return (ia / area) > 0.35;
+}
 
 static void talltime_removeOverlay(UILabel *anim) {
     UILabel *ov = anim ? objc_getAssociatedObject(anim, &kTallTimeOverlayKey) : nil;
@@ -327,10 +346,48 @@ static void talltime_removeOverlay(UILabel *anim) {
 
 static UILabel *talltime_syncOverlay(UILabel *anim, UIFont *font, UIColor *color) {
     if (!anim || !font || !color) return nil;
-    UIWindow *win = anim.window;
-    if (!win) { talltime_removeOverlay(anim); return nil; }
 
-    NSString *text = anim.attributedText.length ? anim.attributedText.string : anim.text;
+    // v0.0.22 锚点选择：优先用"屏幕内真正可见"的那条链，其次才退回 anim。
+    // 两条都离屏时直接放弃自绘（宁可回到系统实色，也不能把数字弄丢）。
+    // 注意：宿主的 window 跟着锚点走 —— 日志证明 anim 这个实例本身就在离屏 window 里
+    // （rect y=-823.96），把自绘层挂到它的 window 上一样看不见。
+    UIView *anchor = nil;
+    CGRect rect = CGRectZero;
+    UIWindow *win = nil;
+    UILabel *cand1 = talltime_visibleSrc;
+    if (cand1 && cand1.window) {
+        CGRect r = [cand1 convertRect:cand1.bounds toView:cand1.window];
+        if (talltime_rectOnScreen(r, cand1.window)) {
+            anchor = cand1; rect = r; win = cand1.window;
+        }
+    }
+    if (!anchor && anim.window) {
+        CGRect r = [anim convertRect:anim.bounds toView:anim.window];
+        if (talltime_rectOnScreen(r, anim.window)) {
+            anchor = anim; rect = r; win = anim.window;
+        }
+    }
+    if (!anchor || !win) {
+        UILabel *ov0 = objc_getAssociatedObject(anim, &kTallTimeOverlayKey);
+        if (ov0) ov0.hidden = YES;
+        if (talltime_liveOverlay == ov0) talltime_liveOverlay = nil;
+        static BOOL offDumped = NO;
+        if (!offDumped) {
+            offDumped = YES;
+            talltime_log([NSString stringWithFormat:
+                @"[TT][OVL] no onscreen anchor (anim=%@ src=%@) -> overlay off",
+                anim.window ? NSStringFromCGRect([anim convertRect:anim.bounds toView:anim.window]) : @"(nowin)",
+                (cand1 && cand1.window) ? NSStringFromCGRect([cand1 convertRect:cand1.bounds toView:cand1.window]) : @"(nil)"]);
+        }
+        return nil;
+    }
+
+    NSString *text = nil;
+    if ([anchor isKindOfClass:[UILabel class]]) {
+        UILabel *al = (UILabel *)anchor;
+        text = al.attributedText.length ? al.attributedText.string : al.text;
+    }
+    if (!text.length) text = anim.attributedText.length ? anim.attributedText.string : anim.text;
     if (!text.length) return nil;
 
     UILabel *ov = objc_getAssociatedObject(anim, &kTallTimeOverlayKey);
@@ -349,68 +406,76 @@ static UILabel *talltime_syncOverlay(UILabel *anim, UIFont *font, UIColor *color
                       NSStringFromClass([win class]), NSStringFromCGRect(anim.bounds)]);
     }
 
-    if (ov.superview != win) {
+    // v0.0.22 几何：convertRect 只用来取【中心点】（屏幕上那条链的中心，可靠）；
+    // 尺寸/缩放一律自己算 —— 用文字自然尺寸 + anchor 的横向 transform.a。
+    // v0.0.21 失败在把离屏的 _UIAnimatingLabel 当锚点，rect 算出 -823.96 → 自绘层飞到屏幕外。
+    UIView *host = win;   // 挂 window：永远不被祖先裁剪，也压在锁屏那层模糊之上
+    if (ov.superview != host) {
         [ov removeFromSuperview];
-        [win addSubview:ov];
+        [host addSubview:ov];
     }
-    // 锁屏视图重建后旧 anim 已销毁，但它挂在 window 上的自绘层还在 —— 清掉，避免残影。
-    for (UIView *sib in win.subviews) {
+    // 清掉同宿主上的历史自绘层（锁屏视图重建后旧实例会残留）
+    for (UIView *sib in host.subviews) {
         if (sib != ov && sib.tag == 20251208) [sib removeFromSuperview];
     }
 
-    // 文本属性：字体 + 实色，并沿用原 label 的段落/字距，保证排版与系统一致。
+    // 文本属性：同一字体 + 实色。段落样式自己造（行高 = 字体行高），绝不复用系统的
+    // 小字号行高 —— 那会把巨型字形裁成一条横带（本次截图里只剩"0"的两根竖笔）。
+    NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+    para.alignment = NSTextAlignmentCenter;   // 锁屏时间恒为居中
+    para.lineBreakMode = NSLineBreakByClipping;
+    para.minimumLineHeight = font.lineHeight;
+    para.maximumLineHeight = font.lineHeight;
     NSMutableDictionary *a = [NSMutableDictionary dictionary];
     a[NSFontAttributeName] = font;
     a[NSForegroundColorAttributeName] = color;
-    if (anim.attributedText.length) {
-        NSDictionary *src = [anim.attributedText attributesAtIndex:0 effectiveRange:NULL];
-        id para = src[NSParagraphStyleAttributeName];
-        if (para) a[NSParagraphStyleAttributeName] = para;
-        id kern = src[NSKernAttributeName];
-        if (kern) a[NSKernAttributeName] = kern;
-    }
+    a[NSParagraphStyleAttributeName] = para;
     NSAttributedString *want = [[NSAttributedString alloc] initWithString:text attributes:a];
     if (!ov.attributedText || ![ov.attributedText isEqualToAttributedString:want]) {
         ov.attributedText = want;
     }
-    ov.textAlignment = anim.textAlignment;
+    ov.font = font;
+    ov.textColor = color;
+    ov.textAlignment = NSTextAlignmentCenter;
     ov.alpha = 1.0;
     ov.layer.opacity = 1.0;
     ov.layer.filters = nil;
     ov.layer.compositingFilter = nil;
     ov.layer.backgroundFilters = nil;
 
-    // 几何：取 anim 当前在 window 里的真实屏幕矩形（已含全部祖先/自身 transform），
-    // 用 bounds + 比例 transform 精确复刻 —— 位置、宽度、高度、横纵缩放全部照抄。
-    CGRect r = [anim convertRect:anim.bounds toView:win];
-    CGSize bs = anim.bounds.size;
-    CGFloat sx = 1.0, sy = 1.0;
-    if (bs.width > 1.0 && bs.height > 1.0 && r.size.width > 1.0 && r.size.height > 1.0) {
-        sx = r.size.width / bs.width;
-        sy = r.size.height / bs.height;
-        if (!isfinite(sx) || sx < 0.05 || sx > 20.0) sx = 1.0;
-        if (!isfinite(sy) || sy < 0.05 || sy > 20.0) sy = 1.0;
-        ov.transform = CGAffineTransformIdentity;
-        ov.bounds = CGRectMake(0, 0, bs.width, bs.height);
-        ov.center = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
-        ov.transform = CGAffineTransformMakeScale(sx, sy);
-    }
+    // 尺寸：文字自然尺寸（横向乘 anchor 的 scaleX）。字形纵向本来就有 434pt 高，
+    // 行高给足，绝不裁。
+    CGFloat sx = anchor.transform.a;
+    if (!isfinite(sx) || sx < 0.2 || sx > 10.0) sx = 1.0;
+    CGSize natural = [text sizeWithAttributes:@{NSFontAttributeName: font}];
+    CGFloat bw = ceil(natural.width) + 8.0;
+    CGFloat bh = MAX(ceil(font.lineHeight), ceil(font.ascender - font.descender)) + 8.0;
+    if (bw < 40.0) bw = 40.0;
 
-    ov.hidden = (anim.hidden || win.hidden || talltime_isEditingPoster(anim));
-    [win bringSubviewToFront:ov];
+    ov.transform = CGAffineTransformIdentity;
+    ov.bounds = CGRectMake(0, 0, bw, bh);
+    ov.center = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+    ov.transform = CGAffineTransformMakeScale(sx, 1.0);
+
+    ov.hidden = (anchor.hidden || anchor.alpha < 0.01 || win.hidden ||
+                 talltime_isEditingPoster(anim));
+    [host bringSubviewToFront:ov];
     if (!ov.hidden) {
         talltime_liveOverlay = ov;
     } else if (talltime_liveOverlay == ov) {
         talltime_liveOverlay = nil;
     }
 
-    static BOOL ovDumped = NO;
-    if (!ovDumped) {
-        ovDumped = YES;
+    // 诊断：锚点种类变化时各打一行（第一次命中 kid0 与第一次退回 anim 各一条，
+    // 一行就够判断"自绘层到底落在屏幕哪里"）。附窗口 bounds 便于确认是否被裁。
+    static Class ovDumpedCls = Nil;
+    if (ovDumpedCls != [anchor class]) {
+        ovDumpedCls = [anchor class];
         talltime_log([NSString stringWithFormat:
-            @"[TT][OVL] win=%.0fx%.0f rect=%@ bs=%@ s=%.2f/%.2f hidden=%d color=%@",
-            win.bounds.size.width, win.bounds.size.height, NSStringFromCGRect(r),
-            NSStringFromCGRect(ov.bounds), sx, sy, ov.hidden, talltime_liveOverlay ? @"live" : @"off"]);
+            @"[TT][OVL] anchor=%@ rect=%@ bounds=%@ center=%@ sx=%.2f lineH=%.0f win=%@ text=%@ hidden=%d",
+            NSStringFromClass([anchor class]), NSStringFromCGRect(rect),
+            NSStringFromCGRect(ov.bounds), NSStringFromCGPoint(ov.center),
+            sx, font.lineHeight, NSStringFromCGRect(win.bounds), text, ov.hidden]);
     }
     return ov;
 }
@@ -911,6 +976,11 @@ static void talltime_flattenLegibility(UIView *label) {
         }
         textSource.clipsToBounds = NO;
 
+        // v0.0.22：记下"屏幕内真正在画字的那条链"（kid0），作为自绘层唯一的锚点。
+        // v0.0.21 拿 _UIAnimatingLabel 当锚点，那个实例的屏幕矩形是 y=-823.96（离屏），
+        // 于是自绘层被挂到屏幕外 824pt —— 屏幕上只剩系统自己画的被裁字形（两条绿柱）。
+        talltime_visibleSrc = textSource;
+
         // v0.0.18：纯色模式 —— 把显示层改成不透明单色（壁纸取色/纯白），
         // 并强制 alpha=1，彻底断掉"背景透过来 → 上下明暗不同 → 看着发灰/有分界"。
         // v0.0.21：窗口级自绘层已经画着实色字了（talltime_liveOverlay），这条链的文字
@@ -953,6 +1023,12 @@ static void talltime_flattenLegibility(UIView *label) {
                 label.layer.contents ? @"YES" : @"nil",
                 animView ? (int)animView.hidden : -1, animView ? animView.alpha : -1.0]);
         }
+    } else if (talltime_visibleSrc &&
+               (talltime_visibleSrc == (UILabel *)label ||
+                talltime_visibleSrc.superview == label)) {
+        // 这条链上根本没有 legibility 分层（或已被系统换掉）：旧锚点作废，
+        // 否则自绘层会一直对着一个已经从层级里消失的 label 算几何。
+        talltime_visibleSrc = nil;
     }
 
     // ⑤ 一次性 dump 自绘层结构，便于下版若仍有残留时精准 hook
@@ -980,6 +1056,50 @@ static void talltime_syncRevealFrame(UIView *label, CGFloat charWidth) {
 }
 
 // 核心：把目标 label 的字体替换为当前高度/粗度档位的烘焙字体
+// v0.0.22：flattenLegibility 里确定了"屏幕内可见链"（kid0）之后，自绘层必须立刻按新锚点
+// 重算一次几何 —— 否则要等下一次 layoutSubviews 才收敛，点亮瞬间会先看到一帧错位。
+// 只重新对齐几何/尺寸，不重建视图、不改字体配置。
+static void talltime_refreshOverlay(UIView *label) {
+    if (!label) return;
+    UILabel *anim = nil;
+    if ([NSStringFromClass([label class]) isEqualToString:@"_UIAnimatingLabel"] &&
+        [label isKindOfClass:[UILabel class]]) {
+        anim = (UILabel *)label;
+    } else if (label.superview) {
+        for (UIView *sib in label.superview.subviews) {
+            if ([NSStringFromClass([sib class]) isEqualToString:@"_UIAnimatingLabel"] &&
+                [sib isKindOfClass:[UILabel class]]) {
+                anim = (UILabel *)sib;
+                break;
+            }
+        }
+    }
+    if (!anim) return;
+    UILabel *ov = objc_getAssociatedObject(anim, &kTallTimeOverlayKey);
+    if (!ov) return;                       // 自绘层还没建过：交给 applyAnimatingLabel 建
+    UIFont *f = ov.font;
+    UIColor *c = ov.textColor;
+    if (!f || !c) return;
+
+    talltime_applyDepth++;
+    UILabel *live = talltime_syncOverlay(anim, f, c);
+    if (live && !live.hidden) {
+        // 自绘层已经落地在屏幕上：立刻把系统这条链的文字改透明，
+        // 免得两遍回调之间出现"系统字 + 自绘字"叠在一起的绿边重影。
+        for (UIView *kid in label.subviews) {
+            if ([objc_getAssociatedObject(kid, &kTallTimeRevealedKey) boolValue] &&
+                [kid isKindOfClass:[UILabel class]]) {
+                talltime_applyClearText((UILabel *)kid);
+            }
+        }
+        if ([objc_getAssociatedObject(label, &kTallTimeRevealedKey) boolValue] &&
+            [label isKindOfClass:[UILabel class]]) {
+            talltime_applyClearText((UILabel *)label);
+        }
+    }
+    talltime_applyDepth--;
+}
+
 static void talltime_applyToLabel(UIView *label, NSString *where) {
     if (!label || talltime_applyDepth > 0) return;
     if (![[TallTimeConfig talltime_shared] talltime_isEnabled]) return;
@@ -1133,6 +1253,11 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     } else {
         label.transform = restore;
     }
+
+    // v0.0.22：几何全部落定后，让自绘层按"屏幕内锚点"(kid0) 重算一次。
+    // 这一步是必须的 —— flattenLegibility 刚刚才确定锚点，若等下次 layout 回调，
+    // 点亮瞬间会先闪一帧自绘层关闭（屏幕上是系统被裁字形）。
+    talltime_refreshOverlay(label);
 
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     talltime_log([NSString stringWithFormat:

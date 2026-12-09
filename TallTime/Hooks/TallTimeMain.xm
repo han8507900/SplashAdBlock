@@ -40,7 +40,7 @@
 //         事件里同步应用；日志封顶 200 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.25";
+static NSString *const kTallTimeVersion = @"0.0.26";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeScaledKey = 13;    // v0.0.23: this label gets our scaleX (width slider)
 static const char kTallTimeOriginalSizeKey = 3;
@@ -53,8 +53,9 @@ static const NSInteger kTallTimeWeightSlotCount = 5;   // 粗度档 0..4 (weight
 static const CGFloat kTallTimeFontScale = 1.35;
 
 static NSInteger talltime_applyDepth = 0;
-static NSInteger talltime_chainHits = 0;      // v0.0.25：稳定态第 3 次命中时 dump 一次时间视图链
-static BOOL talltime_chainDumped = NO;
+static NSInteger talltime_chainHits = 0;      // v0.0.26：兜底计数（窗口迟迟不出现时强制 dump）
+static BOOL talltime_dumpedAnim = NO;         // _UIAnimatingLabel 已 dump
+static BOOL talltime_dumpedLeg = NO;          // SBUILegibilityLabel 已 dump
 static BOOL talltime_fontDiagnosed = NO;
 static BOOL talltime_structureDumped = NO;
 static BOOL talltime_kidDumped = NO;
@@ -480,15 +481,34 @@ static void talltime_dumpStructure(UIView *label) {
 // 与取色、易读性强度、滤镜全部无关 —— 这解释了为什么 v0.0.10~v0.0.21 在颜色上折腾九版无效。
 // 这里一次性打印整条时间视图链：类名 / frame / bounds / 屏幕坐标 / clipsToBounds / hidden / alpha，
 // 用屏幕坐标的 y + 高度直接对上用户截图里那条线的位置，就能确定是哪一层只盖了上半。
+static NSString *talltime_fontDesc(UIView *v) {
+    if (!v) return @"-";
+    UIFont *f = nil;
+    @try {
+        if ([v respondsToSelector:@selector(font)]) {
+            id o = [v valueForKey:@"font"];
+            if ([o isKindOfClass:[UIFont class]]) f = (UIFont *)o;
+        }
+        if (!f && [v respondsToSelector:@selector(attributedText)]) {
+            NSAttributedString *a = [v valueForKey:@"attributedText"];
+            if (a.length) {
+                id o = [a attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL];
+                if ([o isKindOfClass:[UIFont class]]) f = (UIFont *)o;
+            }
+        }
+    } @catch (NSException *e) {}
+    return f ? [NSString stringWithFormat:@"%@/%.0f", f.fontName ?: @"?", f.pointSize] : @"-";
+}
+
 static void talltime_dumpTree(UIView *v, UIWindow *win, NSInteger depth, NSInteger *budget) {
     if (!v || !budget || *budget <= 0) return;
     (*budget)--;
     NSString *name = NSStringFromClass([v class]) ?: @"?";
     CGRect scr = win ? [v convertRect:v.bounds toView:win] : v.frame;
     talltime_log([NSString stringWithFormat:
-        @"[TT][CHAIN]%*s %@ f=%@ b=%@ scr=%@ clips=%d hid=%d a=%.2f",
+        @"[TT][CHAIN]%*s %@ f=%@ b=%@ scr=%@ clips=%d hid=%d a=%.2f font=%@",
         (int)(depth * 2), "", name, NSStringFromCGRect(v.frame), NSStringFromCGRect(v.bounds),
-        NSStringFromCGRect(scr), v.clipsToBounds, v.hidden, v.alpha]);
+        NSStringFromCGRect(scr), v.clipsToBounds, v.hidden, v.alpha, talltime_fontDesc(v)]);
     // 用 contents 画字的层（SBUILegibilityView / _UIAnimatingLabel 的宿主）要看这一行：
     // image 只覆盖原始高度时，露在外面的下半截就是没有磨砂的裸字（用户看到的"灰色"）。
     // 注意 layer.contents 是 CGImageRef 不是 NSObject，绝不能对它发 class 消息。
@@ -522,23 +542,38 @@ static void talltime_dumpTree(UIView *v, UIWindow *win, NSInteger depth, NSInteg
 }
 
 static void talltime_dumpChain(UIView *label) {
-    if (talltime_chainDumped || !label) return;
-    talltime_chainDumped = YES;
+    if (!label) return;
+    // 两条链各 dump 一次：_UIAnimatingLabel（CSProminentTimeView）与 SBUILegibilityLabel（DateView）
+    NSString *cn = NSStringFromClass([label class]) ?: @"?";
+    if ([cn isEqualToString:@"_UIAnimatingLabel"]) {
+        if (talltime_dumpedAnim) return;
+        talltime_dumpedAnim = YES;
+    } else {
+        if (talltime_dumpedLeg) return;
+        talltime_dumpedLeg = YES;
+    }
     UIWindow *win = label.window;
     talltime_log([NSString stringWithFormat:
-        @"[TT][CHAIN] === hits -> root=%@ scr=%@ boundsH=%.1f win=%@",
-        NSStringFromClass([label class]),
+        @"[TT][CHAIN] === %@ -> scr=%@ b=%@ win=%@ winBounds=%@ font=%@",
+        cn,
         win ? NSStringFromCGRect([label convertRect:label.bounds toView:win]) : @"(nil)",
-        label.bounds.size.height, win ? NSStringFromClass([win class]) : @"(nil)"]);
+        NSStringFromCGRect(label.bounds),
+        win ? NSStringFromClass([win class]) : @"(nil)",
+        win ? NSStringFromCGRect(win.bounds) : @"(nil)", talltime_fontDesc(label)]);
     NSInteger budget = 40;
     talltime_dumpTree(label, win, 0, &budget);
-    // 再补一层祖先，确认有没有外层裁剪框
+    // v0.0.26：祖先链必须带「屏幕坐标 + 底边 y」。
+    // 目的：直接找出底边 ≈320pt（屏幕上那条分界线）的那个容器 —— 线上面的字有系统磨砂处理、
+    // 线下面掉成灰色，正是"字的墨迹超出了这个容器的高度"造成的。
     UIView *cur = label.superview;
     NSInteger guard = 0;
-    while (cur && guard++ < 4) {
-        talltime_log([NSString stringWithFormat:@"[TT][CHAIN] ^super%ld %@ f=%@ clips=%d hid=%d",
-                      (long)guard, NSStringFromClass([cur class]), NSStringFromCGRect(cur.frame),
-                      cur.clipsToBounds, cur.hidden]);
+    while (cur && guard++ < 10) {
+        CGRect s = win ? [cur convertRect:cur.bounds toView:win] : CGRectZero;
+        talltime_log([NSString stringWithFormat:
+            @"[TT][CHAIN] ^%ld %@ scr=%@ top=%.0f bottom=%.0f clips=%d hid=%d a=%.2f bg=%@",
+            (long)guard, NSStringFromClass([cur class]), NSStringFromCGRect(s),
+            s.origin.y, s.origin.y + s.size.height, cur.clipsToBounds, cur.hidden, cur.alpha,
+            cur.backgroundColor ? @"set" : @"nil"]);
         cur = cur.superview;
     }
 }
@@ -709,14 +744,12 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [CATransaction commit];
 
-    // v0.0.25：布局稳定后把整条时间视图链打一遍，对上那条固定分界线。
-    // 触发条件：frame 已经撑高（>200pt，系统原始约 138pt）说明我们这轮几何已落地；
-    // 若用户把高度设成 1.0 则永远不满足，兜底第 8 次命中强制 dump，不影响功能。
-    if (!talltime_chainDumped && talltime_chainHits < 20) {
-        talltime_chainHits++;
-        if (label.bounds.size.height > 200.0 || talltime_chainHits >= 8) {
-            talltime_dumpChain(label);
-        }
+    // v0.0.26：只在"真在屏上、已经撑高"时 dump，否则拿到的是离屏 demo 实例（子视图全 0）。
+    // 两条链各打一次（内部按类去重）；若窗口迟迟不出现，兜底第 12 次命中强制打一次。
+    if (talltime_chainHits < 40) talltime_chainHits++;
+    BOOL onScreen = (label.window != nil) && (label.bounds.size.height > 200.0);
+    if (onScreen || talltime_chainHits == 12) {
+        talltime_dumpChain(label);
     }
     talltime_log([NSString stringWithFormat:
         @"[TT][SLOT] label=%@ slot=%ld wslot=%ld scale=%.2f weight=%.2f width=%.2f top=%.0f tx=%.2f bounds=%@ frame=%@ via=%@",

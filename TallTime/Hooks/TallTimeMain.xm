@@ -40,7 +40,7 @@
 //         事件里同步应用；日志封顶 200 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.24";
+static NSString *const kTallTimeVersion = @"0.0.25";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeScaledKey = 13;    // v0.0.23: this label gets our scaleX (width slider)
 static const char kTallTimeOriginalSizeKey = 3;
@@ -53,6 +53,8 @@ static const NSInteger kTallTimeWeightSlotCount = 5;   // 粗度档 0..4 (weight
 static const CGFloat kTallTimeFontScale = 1.35;
 
 static NSInteger talltime_applyDepth = 0;
+static NSInteger talltime_chainHits = 0;      // v0.0.25：稳定态第 3 次命中时 dump 一次时间视图链
+static BOOL talltime_chainDumped = NO;
 static BOOL talltime_fontDiagnosed = NO;
 static BOOL talltime_structureDumped = NO;
 static BOOL talltime_kidDumped = NO;
@@ -472,6 +474,75 @@ static void talltime_dumpStructure(UIView *label) {
 //   已全部删除。若系统原生就有分段，那是壁纸与系统取舍，插件不再干预。
 // ============================================================================
 
+// v0.0.25 精准定位「固定分界线」。
+// 用户实测：分界线位置与壁纸无关，线上是系统原生磨砂色、线下是灰色实字。
+// 位置固定 = 几何边界（某个视图只有原始高度 / 某个父视图 clipsToBounds 裁掉下半），
+// 与取色、易读性强度、滤镜全部无关 —— 这解释了为什么 v0.0.10~v0.0.21 在颜色上折腾九版无效。
+// 这里一次性打印整条时间视图链：类名 / frame / bounds / 屏幕坐标 / clipsToBounds / hidden / alpha，
+// 用屏幕坐标的 y + 高度直接对上用户截图里那条线的位置，就能确定是哪一层只盖了上半。
+static void talltime_dumpTree(UIView *v, UIWindow *win, NSInteger depth, NSInteger *budget) {
+    if (!v || !budget || *budget <= 0) return;
+    (*budget)--;
+    NSString *name = NSStringFromClass([v class]) ?: @"?";
+    CGRect scr = win ? [v convertRect:v.bounds toView:win] : v.frame;
+    talltime_log([NSString stringWithFormat:
+        @"[TT][CHAIN]%*s %@ f=%@ b=%@ scr=%@ clips=%d hid=%d a=%.2f",
+        (int)(depth * 2), "", name, NSStringFromCGRect(v.frame), NSStringFromCGRect(v.bounds),
+        NSStringFromCGRect(scr), v.clipsToBounds, v.hidden, v.alpha]);
+    // 用 contents 画字的层（SBUILegibilityView / _UIAnimatingLabel 的宿主）要看这一行：
+    // image 只覆盖原始高度时，露在外面的下半截就是没有磨砂的裸字（用户看到的"灰色"）。
+    // 注意 layer.contents 是 CGImageRef 不是 NSObject，绝不能对它发 class 消息。
+    if ([name rangeOfString:@"Legibility"].location != NSNotFound ||
+        [name rangeOfString:@"Animating"].location != NSNotFound) {
+        id c = v.layer.contents;
+        NSString *ctype = @"nil";
+        double iw = 0, ih = 0;
+        if (c) {
+            CFTypeRef cf = (__bridge CFTypeRef)c;
+            if (CFGetTypeID(cf) == CGImageGetTypeID()) {
+                ctype = @"CGImage";
+                CGImageRef img = (__bridge CGImageRef)c;
+                iw = (double)CGImageGetWidth(img);
+                ih = (double)CGImageGetHeight(img);
+            } else {
+                ctype = @"other";
+            }
+        }
+        talltime_log([NSString stringWithFormat:
+            @"[TT][CHAIN]%*s  └lay contents=%@ img=%.0fx%.0f scale=%.2f sublayers=%lu masksToBounds=%d",
+            (int)(depth * 2), "", ctype, iw, ih,
+            v.layer.contentsScale, (unsigned long)v.layer.sublayers.count, v.layer.masksToBounds]);
+    }
+    if (depth >= 3) return;
+    NSArray *kids = v.subviews;
+    NSInteger n = (NSInteger)kids.count;
+    for (NSInteger i = 0; i < n && *budget > 0; i++) {
+        talltime_dumpTree(kids[(NSUInteger)i], win, depth + 1, budget);
+    }
+}
+
+static void talltime_dumpChain(UIView *label) {
+    if (talltime_chainDumped || !label) return;
+    talltime_chainDumped = YES;
+    UIWindow *win = label.window;
+    talltime_log([NSString stringWithFormat:
+        @"[TT][CHAIN] === hits -> root=%@ scr=%@ boundsH=%.1f win=%@",
+        NSStringFromClass([label class]),
+        win ? NSStringFromCGRect([label convertRect:label.bounds toView:win]) : @"(nil)",
+        label.bounds.size.height, win ? NSStringFromClass([win class]) : @"(nil)"]);
+    NSInteger budget = 40;
+    talltime_dumpTree(label, win, 0, &budget);
+    // 再补一层祖先，确认有没有外层裁剪框
+    UIView *cur = label.superview;
+    NSInteger guard = 0;
+    while (cur && guard++ < 4) {
+        talltime_log([NSString stringWithFormat:@"[TT][CHAIN] ^super%ld %@ f=%@ clips=%d hid=%d",
+                      (long)guard, NSStringFromClass([cur class]), NSStringFromCGRect(cur.frame),
+                      cur.clipsToBounds, cur.hidden]);
+        cur = cur.superview;
+    }
+}
+
 // 核心：把目标 label 的字体替换为当前高度/粗度档位的烘焙字体
 static void talltime_applyToLabel(UIView *label, NSString *where) {
     if (!label || talltime_applyDepth > 0) return;
@@ -637,6 +708,16 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
 
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [CATransaction commit];
+
+    // v0.0.25：布局稳定后把整条时间视图链打一遍，对上那条固定分界线。
+    // 触发条件：frame 已经撑高（>200pt，系统原始约 138pt）说明我们这轮几何已落地；
+    // 若用户把高度设成 1.0 则永远不满足，兜底第 8 次命中强制 dump，不影响功能。
+    if (!talltime_chainDumped && talltime_chainHits < 20) {
+        talltime_chainHits++;
+        if (label.bounds.size.height > 200.0 || talltime_chainHits >= 8) {
+            talltime_dumpChain(label);
+        }
+    }
     talltime_log([NSString stringWithFormat:
         @"[TT][SLOT] label=%@ slot=%ld wslot=%ld scale=%.2f weight=%.2f width=%.2f top=%.0f tx=%.2f bounds=%@ frame=%@ via=%@",
         NSStringFromClass([label class]), (long)slot, (long)wslot, scale, weight, charWidth, topOffset,

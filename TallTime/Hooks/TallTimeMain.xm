@@ -40,7 +40,7 @@
 //         事件里同步应用；日志封顶 200 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.27";
+static NSString *const kTallTimeVersion = @"0.0.28";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeScaledKey = 13;    // v0.0.23: this label gets our scaleX (width slider)
 static const char kTallTimeOriginalSizeKey = 3;
@@ -55,6 +55,8 @@ static const CGFloat kTallTimeFontScale = 1.35;
 
 static NSInteger talltime_applyDepth = 0;
 static __weak UILabel *talltime_vibOwner = nil;   // v0.0.27：这条时间链对应的 label（weak）
+static BOOL talltime_vibBusy = NO;                // v0.0.28：扩磨砂层时的防重入闸
+static NSInteger talltime_vibWrites = 0;          // v0.0.28：写入次数保险丝（熔断后永不再写）
 static NSInteger talltime_chainHits = 0;      // v0.0.26：兜底计数（窗口迟迟不出现时强制 dump）
 static BOOL talltime_dumpedAnim = NO;         // _UIAnimatingLabel 已 dump
 static BOOL talltime_dumpedLeg = NO;          // SBUILegibilityLabel 已 dump
@@ -596,8 +598,15 @@ static void talltime_dumpChain(UIView *label) {
 // 这个边界只跟系统布局有关、与壁纸无关，所以换任何壁纸线的位置都不动；
 // 而高度调小、字形不越过它时一切正常。这就是那条线的全部真相。
 //
-// 修法：把这一层的 frame 扩到覆盖整块文字（与原 frame 取并集 —— 原生状态
-// 下并集等于原 frame，等于完全不动）。不改任何颜色、不新增任何图层。
+// 修法：把这一层的 frame 往下扩到覆盖整块文字。**顶部永远不动、只改高度。**
+// v0.0.27 的教训（TallTime(19).log + 安全模式）：一开始用"与原 frame 取并集"，
+// 会连 top 一起改；而 ^2 UIView 是撑满这一层的、CSProminentTimeView 在里面顶部对齐
+// （偏移恒为 24.67pt），所以 top 一变时间就整体上移 110pt。更糟的是 label 的位置是在
+// 父坐标系里算的，改了本层 → label 位置变 → 又算出新目标 → 正反馈发散
+// （日志里 top 34.11 → -2.77 → -39.66 一路往屏幕上方跑），调上下位置时发散更快，
+// 布局无限递归 → 看门狗 → 安全模式。
+// 现在 top 恒等于 base.origin.y：^2 顶部不动 → 时间框顶部不动 → 时间位置一个像素都不移，
+// 且 label 位置不再受本次写入影响，不存在反馈回路。
 // ============================================================================
 static UIView *talltime_vibrancyHost(UIView *label) {
     UIView *v = label.superview;
@@ -611,12 +620,16 @@ static UIView *talltime_vibrancyHost(UIView *label) {
 
 static void talltime_expandVibrancy(UIView *label) {
     if (!label) return;
+    if (talltime_vibBusy) return;          // 防重入：改 frame 会再次触发本层 layoutSubviews
+    // 保险丝：正常使用下这块时间每次布局最多写一两次，几百次足以覆盖一整天的锁屏/解锁。
+    // 一旦超过阈值说明又出现未知的循环，立刻永久停手 —— 宁可留着那条线，也绝不再崩。
+    if (talltime_vibWrites > 400) return;
     UIView *v = talltime_vibrancyHost(label);
     UIView *host = v.superview;
     if (!v || !host) return;
 
     // 系统原生 frame 只在第一次见到时记录一次；之后无论系统怎么重置都以此为基准，
-    // 保证"原生状态 = 完全不动"，不会因为反复扩展而越撑越大。
+    // 保证"原生状态 = 完全不动"。
     NSValue *saved = objc_getAssociatedObject(v, &kTallTimeVibBaseKey);
     CGRect base;
     if (!saved) {
@@ -631,18 +644,20 @@ static void talltime_expandVibrancy(UIView *label) {
     // 记下"这一层属于哪个 label"，供 layoutSubviews 兜底重刷时用（weak，不会吊住对象）
     if (label.window) talltime_vibOwner = (UILabel *)label;
 
-    // label 在这一层父视图坐标系里的视觉矩形（含我们的 scaleX，横向也一起覆盖）
     CGRect lr = [label convertRect:label.bounds toView:host];
     if (CGRectIsNull(lr) || CGRectIsEmpty(lr)) return;
     if (!isfinite(lr.origin.y) || !isfinite(lr.size.height)) return;
 
-    CGFloat top = MIN(CGRectGetMinY(base), CGRectGetMinY(lr));
-    CGFloat bottom = MAX(CGRectGetMaxY(base), CGRectGetMaxY(lr));
-    if (bottom - top <= base.size.height + 0.01) return;   // 已完全覆盖 → 一个字节都不写
+    // 只往下扩：顶部锁定 base.origin.y。多留 4pt 余量，并给一个上限防止任何意外放大。
+    CGFloat need = CGRectGetMaxY(lr) - base.origin.y + 4.0;
+    if (!isfinite(need)) return;
+    need = MAX(base.size.height, MIN(need, 1400.0));
 
-    CGRect target = CGRectMake(base.origin.x, top, base.size.width, bottom - top);
+    CGRect target = CGRectMake(base.origin.x, base.origin.y, base.size.width, need);
     if (CGRectEqualToRect(v.frame, target)) return;
 
+    talltime_vibBusy = YES;
+    talltime_vibWrites++;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     [CATransaction setAnimationDuration:0];
@@ -650,15 +665,16 @@ static void talltime_expandVibrancy(UIView *label) {
         v.frame = target;
     } @finally {
         [CATransaction commit];
+        talltime_vibBusy = NO;
     }
 
     static NSInteger vibLogBudget = 8;
     if (vibLogBudget > 0) {
         vibLogBudget--;
         talltime_log([NSString stringWithFormat:
-            @"[TT][VIB] %@ base=%@ label=%@ -> frame=%@ (need %.0f)",
+            @"[TT][VIB] %@ base=%@ label=%@ -> frame=%@ (top locked, h %.0f)",
             NSStringFromClass([v class]), NSStringFromCGRect(base), NSStringFromCGRect(lr),
-            NSStringFromCGRect(v.frame), bottom - top]);
+            NSStringFromCGRect(v.frame), need]);
     }
 }
 
@@ -668,14 +684,12 @@ static void talltime_expandVibrancy(UIView *label) {
 // 这样"时间数字"和"日期 label"两条链各自的磨砂层都不会互相盖掉对方的兜底。
 static IMP talltime_origVibLayout = NULL;
 
-static UILabel *talltime_findMarkedLabel(UIView *v, NSInteger depth) {
-    if (!v || depth > 5) return nil;
+static UILabel *talltime_findAnimatingLabel(UIView *v, NSInteger depth) {
+    if (!v || depth > 6) return nil;
     if ([v isKindOfClass:[UILabel class]] &&
-        [objc_getAssociatedObject(v, &kTallTimeMarkedLabelKey) boolValue]) {
-        return (UILabel *)v;
-    }
+        [NSStringFromClass([v class]) isEqualToString:@"_UIAnimatingLabel"]) return (UILabel *)v;
     for (UIView *sv in v.subviews) {
-        UILabel *r = talltime_findMarkedLabel(sv, depth + 1);
+        UILabel *r = talltime_findAnimatingLabel(sv, depth + 1);
         if (r) return r;
     }
     return nil;
@@ -683,12 +697,13 @@ static UILabel *talltime_findMarkedLabel(UIView *v, NSInteger depth) {
 
 static void talltime_vibLayoutSubviews(UIView *self, SEL _cmd) {
     if (talltime_origVibLayout) ((void (*)(id, SEL))talltime_origVibLayout)(self, _cmd);
-    UILabel *owner = talltime_vibOwner;
-    if (owner && talltime_vibrancyHost(owner) == self) {
-        talltime_expandVibrancy(owner);
-        return;
+    // 只认"真正显示时间的那条链"。三条链（时间数字 / 日期 label / 内部测量 label）
+    // 都挂在这同一层磨砂视图下，若轮流按各自的矩形去扩，高度会每帧在几个值之间跳。
+    UILabel *l = talltime_findAnimatingLabel(self, 0);
+    if (!l) {
+        UILabel *owner = talltime_vibOwner;
+        if (owner && talltime_vibrancyHost(owner) == self) l = owner;
     }
-    UILabel *l = talltime_findMarkedLabel(self, 0);
     if (l) talltime_expandVibrancy(l);
 }
 
@@ -858,9 +873,11 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [CATransaction commit];
 
-    // v0.0.27：几何全部落定后，把包住这块时间的磨砂合成层撑到覆盖整块文字。
-    // 这一步纯改 frame，若不撑，超出 322pt 的墨迹就没有磨砂 → 下半截发灰。
-    talltime_expandVibrancy(label);
+    // v0.0.28：几何全部落定后，把包住这块时间的磨砂合成层往下扩到覆盖整块文字。
+    // 只按 _UIAnimatingLabel（真正显示时间的那条链）算，避免三条链轮流把高度改成不同值。
+    if ([NSStringFromClass([label class]) isEqualToString:@"_UIAnimatingLabel"]) {
+        talltime_expandVibrancy(label);
+    }
 
     // v0.0.26：只在"真在屏上、已经撑高"时 dump，否则拿到的是离屏 demo 实例（子视图全 0）。
     if (talltime_chainHits < 40) talltime_chainHits++;

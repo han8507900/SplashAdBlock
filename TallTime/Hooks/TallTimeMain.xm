@@ -40,7 +40,7 @@
 //         事件里同步应用；日志封顶 200 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.28";
+static NSString *const kTallTimeVersion = @"0.0.29";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeScaledKey = 13;    // v0.0.23: this label gets our scaleX (width slider)
 static const char kTallTimeOriginalSizeKey = 3;
@@ -56,7 +56,9 @@ static const CGFloat kTallTimeFontScale = 1.35;
 static NSInteger talltime_applyDepth = 0;
 static __weak UILabel *talltime_vibOwner = nil;   // v0.0.27：这条时间链对应的 label（weak）
 static BOOL talltime_vibBusy = NO;                // v0.0.28：扩磨砂层时的防重入闸
-static NSInteger talltime_vibWrites = 0;          // v0.0.28：写入次数保险丝（熔断后永不再写）
+static NSInteger talltime_vibWrites = 0;          // v0.0.29：累计写入数（仅诊断，不参与熔断）
+static double talltime_vibFuseWin = 0;            // v0.0.29：限流时间窗起点（CACurrentMediaTime）
+static NSInteger talltime_vibFuseCnt = 0;         // v0.0.29：当前时间窗内写入次数
 static NSInteger talltime_chainHits = 0;      // v0.0.26：兜底计数（窗口迟迟不出现时强制 dump）
 static BOOL talltime_dumpedAnim = NO;         // _UIAnimatingLabel 已 dump
 static BOOL talltime_dumpedLeg = NO;          // SBUILegibilityLabel 已 dump
@@ -621,9 +623,10 @@ static UIView *talltime_vibrancyHost(UIView *label) {
 static void talltime_expandVibrancy(UIView *label) {
     if (!label) return;
     if (talltime_vibBusy) return;          // 防重入：改 frame 会再次触发本层 layoutSubviews
-    // 保险丝：正常使用下这块时间每次布局最多写一两次，几百次足以覆盖一整天的锁屏/解锁。
-    // 一旦超过阈值说明又出现未知的循环，立刻永久停手 —— 宁可留着那条线，也绝不再崩。
-    if (talltime_vibWrites > 400) return;
+    // 保险丝（v0.0.29 改法）：系统每次布局都会把这一层重置回原生高度，我们必须跟着补回来，
+    // 所以"写入次数"正常就会一直涨 —— v0.0.28 用绝对上限 400 会在几十次亮屏后被永久熔断，
+    // 之后分界线又悄悄回来。真正的病态情形是"每秒成百上千次"，因此改成时间窗限流：
+    // 同一秒内超过 30 次就本秒停手，下一秒自动恢复；正常使用永远碰不到，真死循环也拦得住。
     UIView *v = talltime_vibrancyHost(label);
     UIView *host = v.superview;
     if (!v || !host) return;
@@ -655,6 +658,15 @@ static void talltime_expandVibrancy(UIView *label) {
 
     CGRect target = CGRectMake(base.origin.x, base.origin.y, base.size.width, need);
     if (CGRectEqualToRect(v.frame, target)) return;
+
+    // 真正要写之前才计配额：无效调用不消耗，正常使用一秒最多也就一两次。
+    double vibNow = CACurrentMediaTime();
+    if (vibNow - talltime_vibFuseWin > 1.0) {
+        talltime_vibFuseWin = vibNow;
+        talltime_vibFuseCnt = 0;
+    }
+    if (talltime_vibFuseCnt >= 30) return;
+    talltime_vibFuseCnt++;
 
     talltime_vibBusy = YES;
     talltime_vibWrites++;

@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <CoreText/CoreText.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <unistd.h>
@@ -39,7 +40,7 @@
 //         事件里同步应用；日志封顶 200 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.23";
+static NSString *const kTallTimeVersion = @"0.0.24";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeScaledKey = 13;    // v0.0.23: this label gets our scaleX (width slider)
 static const char kTallTimeOriginalSizeKey = 3;
@@ -477,6 +478,15 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     if (![[TallTimeConfig talltime_shared] talltime_isEnabled]) return;
     if (talltime_isEditingPoster(label)) return;
 
+    // v0.0.24：整段几何写入放进"零动画"事务。
+    // 解锁/锁屏转场时系统会重新布局这块时间，而我们内部是
+    //   摘 transform → 写 frame/bounds → 装回 scaleX（setFrame: 拦截器同理）
+    // 三段连续赋值。若被 CoreAnimation 的隐式动画（默认 0.25s）捕捉并插值，
+    // 视觉上就是"时间从中间向左右两边拉一下"。disableActions 后只渲染最终状态。
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [CATransaction setAnimationDuration:0];
+
     CGFloat scale = talltime_currentScale();
     CGFloat weight = talltime_currentWeight();
     NSInteger slot = talltime_slotForScale(scale);
@@ -617,10 +627,16 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     // 先打标记，让 setFrame: 拦截器知道"这个 transform 是我们加的"，宽度写入才能
     // 在 identity 下落地、不被 UIKit 当外接矩形反推 bounds。
     objc_setAssociatedObject(label, &kTallTimeScaledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    label.transform = fabs(charWidth - 1.0) > 0.001
+    // 同值不重写：稳态下（解锁/锁屏反复转场）这里每帧都会被 layout 触发一次，
+    // 若每次都重新赋值，即使有事务兜底也是白做功；值没变就完全不动 layer。
+    CGAffineTransform want = fabs(charWidth - 1.0) > 0.001
         ? CGAffineTransformMakeScale(charWidth, 1.0) : CGAffineTransformIdentity;
+    if (!CGAffineTransformEqualToTransform(label.transform, want)) {
+        label.transform = want;
+    }
 
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [CATransaction commit];
     talltime_log([NSString stringWithFormat:
         @"[TT][SLOT] label=%@ slot=%ld wslot=%ld scale=%.2f weight=%.2f width=%.2f top=%.0f tx=%.2f bounds=%@ frame=%@ via=%@",
         NSStringFromClass([label class]), (long)slot, (long)wslot, scale, weight, charWidth, topOffset,
@@ -722,9 +738,20 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
         %orig;
         return;
     }
-    self.transform = CGAffineTransformIdentity;
-    %orig;
-    self.transform = CGAffineTransformMakeScale(w, 1.0);
+    // v0.0.24：这套"摘 transform → 原实现写 frame → 装回 scaleX"必须是零动画。
+    // 否则系统每一次布局（解锁/锁屏转场、状态变化）都会让这块时间横向插值一次 ——
+    // 表现就是"时间向左右两边拉一下再回来"。事务里同时禁掉系统这次 setFrame 的动画，
+    // 让它在最终几何上一次性落地。
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [CATransaction setAnimationDuration:0];
+    @try {
+        self.transform = CGAffineTransformIdentity;
+        %orig;
+    } @finally {
+        self.transform = CGAffineTransformMakeScale(w, 1.0);
+        [CATransaction commit];
+    }
 }
 
 %end

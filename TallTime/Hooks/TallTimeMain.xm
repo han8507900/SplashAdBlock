@@ -7,16 +7,19 @@
 #import <string.h>
 #import "TallTimeConfig.h"
 
-// SpringBoard 私有易读性标签：strength 控制"易读性阴影层"强度，设为 0 可关闭双层着色。
-@interface NSObject (TallTimeLegibility)
-- (void)setStrength:(double)strength;
-- (double)strength;
-@end
 #import "TallTimePrivate.h"
 #import "TallTimePaths.h"
 
 // ============================================================================
 // TallTime —— 锁屏时间纵向拉高（数字变高，宽度不变）
+//
+// v0.0.23（当前）：功能基线回退到 v0.0.17（=deb 5.3.6），并把所有与颜色有关的代码
+//   整段删除。明确边界：插件只改「系统原时间」本身的字体/尺寸/位置，绝不隐藏系统
+//   文字、绝不叠加自绘层、绝不写前景色/透明度/易读性强度/滤镜/显示层。
+//   随删除的功能：flattenLegibility（strength=0 + 藏 SBUILegibilityView + reveal kid0）、
+//   syncRevealFrame（kid0 几何）、SBUILegibilityView 的 setHidden:/setImage:/updateImage
+//   拦截、窗口级自绘实色层、壁纸取色/纯白开关、以及全部颜色诊断。
+//   宽度改由「包住绘制层的 label 自身 transform.scaleX」承担（同样只是渲染缩放）。
 //
 // v0.0.5 变更：
 //   ①高度滑条上限 2.0 -> 5.0，17 档烘焙字体 HGHT 100~500（字形高度 1x~5x）。
@@ -33,18 +36,15 @@
 // 编辑态：沿 superview 链检测 usesEditingLayout / Editing / Switcher / Gallery，
 //         命中则完全旁路，不影响系统长按编辑壁纸时的字体预览。
 // 低耗电：无 NSTimer/CADisplayLink/轮询，只在 layout/setFont/setAttributedText
-//         事件里同步应用；日志封顶 120 行覆盖写。
+//         事件里同步应用；日志封顶 200 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.22";
+static NSString *const kTallTimeVersion = @"0.0.23";
 static const char kTallTimeMarkedLabelKey = 2;
-static const char kTallTimeRevealedKey = 9;   // kid0 已被我们显示出来（幂等标记）
-static const char kTallTimeAnimKey = 10;      // _UIAnimatingLabel 已标记（真正显示层）
-static const char kTallTimeLegKey = 11;       // v0.0.14：需要强制隐藏的 SBUILegibilityView
+static const char kTallTimeScaledKey = 13;    // v0.0.23: this label gets our scaleX (width slider)
 static const char kTallTimeOriginalSizeKey = 3;
 static const char kTallTimeOriginalOriginYKey = 4;
 static const char kTallTimeLockedCenterXKey = 12;   // v0.0.17：锁定水平中心（与文字宽度无关）
-static const char kTallTimeOverlayKey = 13;         // v0.0.20：自绘实色文字层（叠在 _UIAnimatingLabel 上）
 static const NSInteger kTallTimeSlotCount = 17;        // 高度档 0..16 (scale 1..5)
 static const NSInteger kTallTimeWeightSlotCount = 5;   // 粗度档 0..4 (weight 1..5)
 // 字号放大倍率：撑大 label frame 突破系统 119pt 裁剪。字形宽度由 HGHT 轴决定
@@ -56,8 +56,6 @@ static BOOL talltime_fontDiagnosed = NO;
 static BOOL talltime_structureDumped = NO;
 static BOOL talltime_kidDumped = NO;
 static BOOL talltime_animDumped = NO;
-// v0.0.19 可见性诊断节流（每 60 次 apply 打一行，够定位又不刷屏）
-static NSInteger talltime_visTick = 0;
 
 // ---------- 轻量日志（覆盖写单文件，SpringBoard 可写全局目录，失败回退自身沙盒） ----------
 static NSString *talltime_logPath(void) {
@@ -81,9 +79,6 @@ static NSString *talltime_logPath(void) {
 static NSAttributedString *talltime_attributedBySlot(NSAttributedString *attr, NSInteger slot,
                                                      NSInteger wslot, CGFloat targetSize,
                                                      CGFloat charWidth, BOOL *changed);
-// v0.0.18 前置声明：颜色工具定义在 flattenLegibility 之前、但被更早的函数调用。
-static UIColor *talltime_solidTextColor(UIView *legView);
-static void talltime_applySolidColor(UILabel *l, UIColor *color);
 
 static NSInteger talltime_logLines = 0;
 static void talltime_log(NSString *msg) {
@@ -210,20 +205,6 @@ static CGFloat talltime_currentTopOffset(void) {
     return v;
 }
 
-// v0.0.18：纯色数字开关（默认开）。关掉则保留系统原生的"深色半透明"。
-static BOOL talltime_solidEnabled(void) {
-    id value = [[TallTimeConfig talltime_shared] talltime_valueForKey:@"solidColor"
-                                                        defaultValue:@(YES)];
-    return [value isKindOfClass:[NSNumber class]] ? [value boolValue] : YES;
-}
-
-// v0.0.18：纯色模式下用纯白（关闭 = 跟随壁纸取色）。
-static BOOL talltime_forceWhite(void) {
-    id value = [[TallTimeConfig talltime_shared] talltime_valueForKey:@"whiteColor"
-                                                        defaultValue:@(NO)];
-    return [value isKindOfClass:[NSNumber class]] ? [value boolValue] : NO;
-}
-
 // stretchScale 1.0~5.0 -> slot 0~16
 static NSInteger talltime_slotForScale(CGFloat scale) {
     NSInteger slot = (NSInteger)lround((scale - 1.0) / 4.0 * (double)(kTallTimeSlotCount - 1));
@@ -293,222 +274,8 @@ static UIFont *talltime_fontBySlot(UIFont *base, NSInteger slot, NSInteger wslot
 //   把 matrix 丢了。SBUILegibilityLabel 走 KVC 设 ivar 才保住矩阵（但它不显示）。
 //
 // 正解：宽度必须通过 attributedText 的 NSFontAttributeName 设置（CoreText 矩阵保留），
-// 同时把前景色 alpha 强制为 1、去阴影 —— 消除"半透明数字叠壁纸"造成的上下色差。
+// 宽度只用 CoreText 矩阵/transform 表达，不碰任何前景色属性。
 // ============================================================================
-// ============================================================================
-// v0.0.21 自绘层改挂到【窗口】这一级（本轮真正的解法）
-// 日志 TallTime(2).log 里 [TT][PROM] 已经把两条链都洗白了：
-//   CSProminentTimeView h=0 a=1.00 flt=nil comp=nil cnt=nil subs=1
-//     _UIAnimatingLabel h=0 a=1.00 flt=nil comp=nil cnt=nil subs=0
-// 模型层状态干净得无可挑剔，可截图里数字依然是"绿色被背景冲淡"的半透明。
-// 对截图做像素采样证实：数字内部颜色 ≈ 背景色 + 一点绿，而且边缘发软 ——
-// 说明把数字冲淡的那层【在时钟子树的上面】（iOS 17 锁屏会在时钟之上压一层
-// 模糊/调暗的壁纸副本做可读性）。v0.0.20 把自绘层挂进了 CSProminentTimeView，
-// 等于把自己也塞到了那层下面 —— 一样被冲淡，用户才说"还是分层"。
-//
-// 所以本版两件事：
-//  ① 自绘层挂到 window 上（压在所有锁屏图层最上面），几何用
-//     convertRect:toView:window 取"当前屏幕上真实的矩形"，bounds/比例 transform 精确复刻，
-//     位置/宽度/高度/缩放与系统当前呈现完全一致，不引入新的偏移；
-//  ② 系统两条链的文字统统改成透明 —— 屏幕上只剩我们这一层实色字，
-//     没有第二份文字可叠，也就不会再有重影、冲淡、上下分界。
-//     （自绘层没就绪时不动系统文字，宁可先让系统正常显示，绝不让时间消失。）
-static __weak UILabel *talltime_liveOverlay = nil;
-// v0.0.22：最近一次被 reveal 出来的"真实文字源"（SBUILegibilityLabel 的 kid0）。
-// TallTime(3).log 的 [TT][OVL] rect y=-823.96 证明：把 _UIAnimatingLabel 当自绘层参照系
-// 是错的 —— 那个实例的 convertRect 落在屏幕上方 824pt，自绘层挂过去自然看不见。
-// 而屏幕上的数字一直是 kid0 这条链画出来的（它的 bounds 496 高、不裁剪，巨型字形能完整
-// 显示）。所以自绘层必须以"屏幕内那条链"为锚点。
-static __weak UILabel *talltime_visibleSrc = nil;
-
-// 矩形是否真的在屏幕内（面积占比 > 35%），用来否决离屏实例。
-static BOOL talltime_rectOnScreen(CGRect r, UIWindow *win) {
-    if (!win) return NO;
-    if (r.size.width < 20.0 || r.size.height < 20.0) return NO;
-    if (!isfinite(r.origin.x) || !isfinite(r.origin.y)) return NO;
-    CGRect inter = CGRectIntersection(r, win.bounds);
-    if (CGRectIsNull(inter) || CGRectIsEmpty(inter)) return NO;
-    CGFloat area = r.size.width * r.size.height;
-    CGFloat ia = inter.size.width * inter.size.height;
-    if (area <= 0.0) return NO;
-    return (ia / area) > 0.35;
-}
-
-static void talltime_removeOverlay(UILabel *anim) {
-    UILabel *ov = anim ? objc_getAssociatedObject(anim, &kTallTimeOverlayKey) : nil;
-    if (ov) {
-        [ov removeFromSuperview];
-        if (anim) objc_setAssociatedObject(anim, &kTallTimeOverlayKey, nil,
-                                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    if (talltime_liveOverlay) talltime_liveOverlay = nil;
-}
-
-static UILabel *talltime_syncOverlay(UILabel *anim, UIFont *font, UIColor *color) {
-    if (!anim || !font || !color) return nil;
-
-    // v0.0.22 锚点选择：优先用"屏幕内真正可见"的那条链，其次才退回 anim。
-    // 两条都离屏时直接放弃自绘（宁可回到系统实色，也不能把数字弄丢）。
-    // 注意：宿主的 window 跟着锚点走 —— 日志证明 anim 这个实例本身就在离屏 window 里
-    // （rect y=-823.96），把自绘层挂到它的 window 上一样看不见。
-    UIView *anchor = nil;
-    CGRect rect = CGRectZero;
-    UIWindow *win = nil;
-    UILabel *cand1 = talltime_visibleSrc;
-    if (cand1 && cand1.window) {
-        CGRect r = [cand1 convertRect:cand1.bounds toView:cand1.window];
-        if (talltime_rectOnScreen(r, cand1.window)) {
-            anchor = cand1; rect = r; win = cand1.window;
-        }
-    }
-    if (!anchor && anim.window) {
-        CGRect r = [anim convertRect:anim.bounds toView:anim.window];
-        if (talltime_rectOnScreen(r, anim.window)) {
-            anchor = anim; rect = r; win = anim.window;
-        }
-    }
-    if (!anchor || !win) {
-        UILabel *ov0 = objc_getAssociatedObject(anim, &kTallTimeOverlayKey);
-        if (ov0) ov0.hidden = YES;
-        if (talltime_liveOverlay == ov0) talltime_liveOverlay = nil;
-        static BOOL offDumped = NO;
-        if (!offDumped) {
-            offDumped = YES;
-            talltime_log([NSString stringWithFormat:
-                @"[TT][OVL] no onscreen anchor (anim=%@ src=%@) -> overlay off",
-                anim.window ? NSStringFromCGRect([anim convertRect:anim.bounds toView:anim.window]) : @"(nowin)",
-                (cand1 && cand1.window) ? NSStringFromCGRect([cand1 convertRect:cand1.bounds toView:cand1.window]) : @"(nil)"]);
-        }
-        return nil;
-    }
-
-    NSString *text = nil;
-    if ([anchor isKindOfClass:[UILabel class]]) {
-        UILabel *al = (UILabel *)anchor;
-        text = al.attributedText.length ? al.attributedText.string : al.text;
-    }
-    if (!text.length) text = anim.attributedText.length ? anim.attributedText.string : anim.text;
-    if (!text.length) return nil;
-
-    UILabel *ov = objc_getAssociatedObject(anim, &kTallTimeOverlayKey);
-    if (!ov) {
-        ov = [[UILabel alloc] initWithFrame:CGRectZero];
-        ov.tag = 20251208;   // 唯一标记，便于清理视图重建后遗留的旧自绘层
-        ov.backgroundColor = [UIColor clearColor];
-        ov.userInteractionEnabled = NO;
-        ov.opaque = NO;
-        ov.clipsToBounds = NO;
-        ov.numberOfLines = 1;
-        ov.lineBreakMode = NSLineBreakByClipping;
-        ov.alpha = 1.0;
-        objc_setAssociatedObject(anim, &kTallTimeOverlayKey, ov, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        talltime_log([NSString stringWithFormat:@"[TT][OVL] created win=%@ animBounds=%@",
-                      NSStringFromClass([win class]), NSStringFromCGRect(anim.bounds)]);
-    }
-
-    // v0.0.22 几何：convertRect 只用来取【中心点】（屏幕上那条链的中心，可靠）；
-    // 尺寸/缩放一律自己算 —— 用文字自然尺寸 + anchor 的横向 transform.a。
-    // v0.0.21 失败在把离屏的 _UIAnimatingLabel 当锚点，rect 算出 -823.96 → 自绘层飞到屏幕外。
-    UIView *host = win;   // 挂 window：永远不被祖先裁剪，也压在锁屏那层模糊之上
-    if (ov.superview != host) {
-        [ov removeFromSuperview];
-        [host addSubview:ov];
-    }
-    // 清掉同宿主上的历史自绘层（锁屏视图重建后旧实例会残留）
-    for (UIView *sib in host.subviews) {
-        if (sib != ov && sib.tag == 20251208) [sib removeFromSuperview];
-    }
-
-    // 文本属性：同一字体 + 实色。段落样式自己造（行高 = 字体行高），绝不复用系统的
-    // 小字号行高 —— 那会把巨型字形裁成一条横带（本次截图里只剩"0"的两根竖笔）。
-    NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
-    para.alignment = NSTextAlignmentCenter;   // 锁屏时间恒为居中
-    para.lineBreakMode = NSLineBreakByClipping;
-    para.minimumLineHeight = font.lineHeight;
-    para.maximumLineHeight = font.lineHeight;
-    NSMutableDictionary *a = [NSMutableDictionary dictionary];
-    a[NSFontAttributeName] = font;
-    a[NSForegroundColorAttributeName] = color;
-    a[NSParagraphStyleAttributeName] = para;
-    NSAttributedString *want = [[NSAttributedString alloc] initWithString:text attributes:a];
-    if (!ov.attributedText || ![ov.attributedText isEqualToAttributedString:want]) {
-        ov.attributedText = want;
-    }
-    ov.font = font;
-    ov.textColor = color;
-    ov.textAlignment = NSTextAlignmentCenter;
-    ov.alpha = 1.0;
-    ov.layer.opacity = 1.0;
-    ov.layer.filters = nil;
-    ov.layer.compositingFilter = nil;
-    ov.layer.backgroundFilters = nil;
-
-    // 尺寸：文字自然尺寸（横向乘 anchor 的 scaleX）。字形纵向本来就有 434pt 高，
-    // 行高给足，绝不裁。
-    CGFloat sx = anchor.transform.a;
-    if (!isfinite(sx) || sx < 0.2 || sx > 10.0) sx = 1.0;
-    CGSize natural = [text sizeWithAttributes:@{NSFontAttributeName: font}];
-    CGFloat bw = ceil(natural.width) + 8.0;
-    CGFloat bh = MAX(ceil(font.lineHeight), ceil(font.ascender - font.descender)) + 8.0;
-    if (bw < 40.0) bw = 40.0;
-
-    ov.transform = CGAffineTransformIdentity;
-    ov.bounds = CGRectMake(0, 0, bw, bh);
-    ov.center = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
-    ov.transform = CGAffineTransformMakeScale(sx, 1.0);
-
-    ov.hidden = (anchor.hidden || anchor.alpha < 0.01 || win.hidden ||
-                 talltime_isEditingPoster(anim));
-    [host bringSubviewToFront:ov];
-    if (!ov.hidden) {
-        talltime_liveOverlay = ov;
-    } else if (talltime_liveOverlay == ov) {
-        talltime_liveOverlay = nil;
-    }
-
-    // 诊断：锚点种类变化时各打一行（第一次命中 kid0 与第一次退回 anim 各一条，
-    // 一行就够判断"自绘层到底落在屏幕哪里"）。附窗口 bounds 便于确认是否被裁。
-    static Class ovDumpedCls = Nil;
-    if (ovDumpedCls != [anchor class]) {
-        ovDumpedCls = [anchor class];
-        talltime_log([NSString stringWithFormat:
-            @"[TT][OVL] anchor=%@ rect=%@ bounds=%@ center=%@ sx=%.2f lineH=%.0f win=%@ text=%@ hidden=%d",
-            NSStringFromClass([anchor class]), NSStringFromCGRect(rect),
-            NSStringFromCGRect(ov.bounds), NSStringFromCGPoint(ov.center),
-            sx, font.lineHeight, NSStringFromCGRect(win.bounds), text, ov.hidden]);
-    }
-    return ov;
-}
-
-// v0.0.21：系统那条链的文字改透明 —— 屏幕上只留自绘层一份，杜绝重影/冲淡。
-static void talltime_applyClearText(UILabel *l) {
-    if (!l) return;
-    UIColor *clear = [UIColor colorWithWhite:0.0 alpha:0.0];
-    if (l.attributedText.length) {
-        NSMutableAttributedString *m = [l.attributedText mutableCopy];
-        NSRange all = NSMakeRange(0, m.length);
-        [m addAttribute:NSForegroundColorAttributeName value:clear range:all];
-        [m removeAttribute:NSShadowAttributeName range:all];
-        if (![m isEqualToAttributedString:l.attributedText]) l.attributedText = m;
-    }
-    l.textColor = clear;
-}
-
-// 一次性 dump CSProminentTimeView 完整子树（此前从未 dump 过这条真正显示链）。
-static BOOL talltime_promDumped = NO;
-static void talltime_dumpProminentTree(UIView *view, NSInteger depth) {
-    if (!view || depth > 3) return;
-    NSMutableString *pad = [NSMutableString string];
-    for (NSInteger i = 0; i < depth; i++) [pad appendString:@"  "];
-    CALayer *ly = view.layer;
-    talltime_log([NSString stringWithFormat:
-        @"[TT][PROM]%@%@ h=%d a=%.2f op=%.2f flt=%@ comp=%@ cnt=%@ subs=%lu",
-        pad, NSStringFromClass([view class]), view.hidden, view.alpha, ly.opacity,
-        ly.filters ? @"YES" : @"nil", ly.compositingFilter ?: @"nil",
-        ly.contents ? @"YES" : @"nil", (unsigned long)view.subviews.count]);
-    for (UIView *kid in view.subviews) talltime_dumpProminentTree(kid, depth + 1);
-}
-
 static void talltime_applyAnimatingLabel(UILabel *l, NSInteger slot, NSInteger wslot,
                                          CGFloat targetSize, CGFloat charWidth) {
     if (!l) return;
@@ -517,10 +284,12 @@ static void talltime_applyAnimatingLabel(UILabel *l, NSInteger slot, NSInteger w
     // 又清掉整条显示链的 legibility 滤镜，结果数字失去壁纸取色的绿色、整体发灰
     // （用户："颜色整体上变成灰色了，没有原来的色彩了"）。本版只替换字体，
     // attributedText 其余属性（动态前景色/阴影/取色）原样保留，交还系统原生机制。
+    // v0.0.23：这条策略保持到最后 —— 模块里已不存在任何写颜色的代码。
     NSAttributedString *attr = l.attributedText;
     if (!attr.length && l.text.length) {
-        // 系统 setText 清空了 attributedText：用当前原生 textColor + font 重建，
-        // 保留动态色对象本身（不 resolve），只让字体走烘焙档位。
+        // 系统 setText 清空了 attributedText：用当前原生 textColor + font 重建。
+        // 注意这不是"设颜色"—— 只是把 label 自己此刻的颜色对象原样搬进新字符串，
+        // 不 resolve、不替换、不改透明度；去掉它反而会让文字掉回 UILabel 默认色。
         NSMutableDictionary *a = [NSMutableDictionary dictionary];
         if (l.font) a[NSFontAttributeName] = l.font;
         if (l.textColor) a[NSForegroundColorAttributeName] = l.textColor;
@@ -533,41 +302,6 @@ static void talltime_applyAnimatingLabel(UILabel *l, NSInteger slot, NSInteger w
         l.attributedText = newAttr;   // 只换字体，动态色/阴影/取色属性全部保留
         talltime_applyDepth--;
     }
-
-    // v0.0.21：先建/同步窗口级自绘层（几何取本 label 的屏幕矩形），
-    // 自绘层就绪后再把系统这层文字改透明；自绘层没就绪时退回 v0.0.18 的实色，
-    // 绝不让时间消失。
-    UIColor *solid = talltime_solidTextColor(nil);
-    UILabel *ov = nil;
-    if (solid) {
-        UIFont *ovFont = nil;
-        if (l.attributedText.length) {
-            id f = [l.attributedText attributesAtIndex:0 effectiveRange:NULL][NSFontAttributeName];
-            if ([f isKindOfClass:[UIFont class]]) ovFont = f;
-        }
-        if (!ovFont) ovFont = l.font;
-        ov = talltime_syncOverlay(l, ovFont, solid);
-    } else {
-        talltime_removeOverlay(l);
-    }
-
-    if (solid && ov && !ov.hidden) {
-        talltime_applyDepth++;
-        talltime_applyClearText(l);
-        talltime_applyDepth--;
-    } else if (solid) {
-        talltime_applyDepth++;
-        talltime_applySolidColor(l, solid);
-        talltime_applyDepth--;
-    }
-
-    // 清掉这条链上可能残留的合成滤镜（顺手）。
-    @try {
-        l.layer.filters = nil;
-        l.layer.backgroundFilters = nil;
-        l.layer.compositingFilter = nil;
-        l.layer.opacity = 1.0;
-    } @catch (NSException *e) {}
 
     // v0.0.16 宽度 transform 统一在 applyToLabel 几何算完后设置（见函数末尾），
     // 这里不碰 transform —— 否则后续 frame/bounds 写回会被 UIKit 反推。
@@ -727,379 +461,17 @@ static void talltime_dumpStructure(UIView *label) {
 }
 
 // ============================================================================
-// v0.0.10 分界线根治（真正画字的层）：
-// TallTime(9).log 铁证：
-//   DUMP1 attrLen=0        → 外层 SBUILegibilityLabel 自己没有文字
-//   DUMP4 kid0=UILabel hidden=1 attrLen=5 → 持有真实文字，但被系统隐藏
-//   DUMP4 kid1=SBUILegibilityView hidden=0 font=- attrLen=-1 → 真正画字的自绘层
-// 之前 v0.0.5~v0.0.9 全在改 font/attributedText，对自绘的 SBUILegibilityView
-// 完全无效；v0.0.9 甚至改的是隐藏的 kid0，屏幕上看不见 → "无任何变化"。
-//
-// 截图现象：上半浅绿半透明、下半深绿实心、水平分界——这是 SBUILegibilityView
-// 的"易读性"(legibility) 机制：按文字所在位置的壁纸明暗，把文字分两段着色 +
-// 半透明叠加保证可读。字体拉高约 4 倍后数字跨过壁纸明暗交界，分界线暴露。
-//
-// 修法（多管齐下，只针对颜色，不碰已经生效的字体/高度/宽度/位置）：
-//   ①SBUILegibilityLabel 的 strength=0 关闭易读性阴影层（双层着色的根源）。
-//   ②遍历整棵子树，把所有 label 的前景色 alpha 强制为 1（消除半透明叠壁纸）。
-//   ③清掉 NSShadowAttributeName（易读性阴影的文字级残留）。
-//   ④一次性 dump SBUILegibilityView 的全部 ivar + 方法，若仍有问题下版精准修。
-// 低耗电：只在命中 label 时同步执行，无定时器/轮询；dump 只跑一次。
 // ============================================================================
-static BOOL talltime_legibilityDumpDone = NO;
-
-static void talltime_dumpLegibilityView(UIView *view) {
-    if (talltime_legibilityDumpDone) return;
-    talltime_legibilityDumpDone = YES;
-
-    Class cls = object_getClass(view);
-    talltime_log([NSString stringWithFormat:@"[TT][LEG] cls=%@ super=%@",
-                  NSStringFromClass(cls),
-                  class_getSuperclass(cls) ? NSStringFromClass(class_getSuperclass(cls)) : @"nil"]);
-
-    // ivar 列表 + 值（UIColor/CGFloat/ BOOL 常见）
-    unsigned int count = 0;
-    Ivar *ivars = class_copyIvarList(cls, &count);
-    for (unsigned int i = 0; i < count && i < 40; i++) {
-        const char *name = ivar_getName(ivars[i]);
-        const char *type = ivar_getTypeEncoding(ivars[i]);
-        NSString *valDesc = @"-";
-        @try {
-            if (type && type[0] == '@') {
-                id v = object_getIvar(view, ivars[i]);
-                if ([v isKindOfClass:[NSString class]]) {
-                    valDesc = [NSString stringWithFormat:@"\"%@\"", [v length] > 30 ? [[v substringToIndex:30] stringByAppendingString:@"..."] : v];
-                } else if ([v isKindOfClass:[UIColor class]]) {
-                    CGFloat r=0,g=0,b=0,a=0;
-                    [(UIColor *)v getRed:&r green:&g blue:&b alpha:&a];
-                    valDesc = [NSString stringWithFormat:@"UIColor(%.2f,%.2f,%.2f,%.2f)", r,g,b,a];
-                } else if (v) {
-                    valDesc = NSStringFromClass([v class]);
-                }
-            } else if (type && (type[0] == 'd' || type[0] == 'f')) {
-                // 基本数值 ivar：用 offset + memcpy 读取，避免 object_getIvar 误用。
-                char *base = (char *)(__bridge void *)view;
-                double d = 0.0;
-                memcpy(&d, base + ivar_getOffset(ivars[i]), sizeof(double));
-                valDesc = [NSString stringWithFormat:@"%.3f", d];
-            }
-        } @catch (NSException *e) { valDesc = @"EXC"; }
-        talltime_log([NSString stringWithFormat:@"[TT][LEG] ivar %s : %s = %@", name, type ?: "?", valDesc]);
-    }
-    if (ivars) free(ivars);
-
-    // 方法列表（找绘制/着色入口，供下版精准 hook）
-    unsigned int mcount = 0;
-    Method *methods = class_copyMethodList(cls, &mcount);
-    NSMutableString *names = [NSMutableString string];
-    for (unsigned int i = 0; i < mcount && i < 60; i++) {
-        [names appendFormat:@"%s ", sel_getName(method_getName(methods[i]))];
-    }
-    if (methods) free(methods);
-    talltime_log([NSString stringWithFormat:@"[TT][LEG] methods=%@", names]);
-}
-
+// v0.0.23 颜色策略（最终定案，用户要求）：
+//   完全不碰颜色、不藏任何层、不换显示层 —— 系统原本怎么画这块时间，就怎么画。
+//   易读性(shadow/取色/半透明混合)由系统自己决定；插件只做四件事：
+//   换字体（高度/粗度/宽度烘焙档）→ 撑高 frame → y 偏移 → scaleX 缩放宽度。
+//   历史上 v0.0.10~v0.0.21 试图"修复"上下分段/发灰，手段（strength=0 / 藏
+//   SBUILegibilityView / reveal kid0 / 自绘实色层）本质上都是改颜色或换绘制层，
+//   已全部删除。若系统原生就有分段，那是壁纸与系统取舍，插件不再干预。
 // ============================================================================
-// v0.0.16：删除 v0.0.13~15 的静态色钉死（talltime_staticOpaqueColor）、
-// 去阴影（talltime_opaqueAttributed）、清滤镜（talltime_clearFilters）三个函数。
-// 那套方案把系统原生壁纸取色彻底破坏，导致数字失去绿色、整体发灰。
-// 本版保留原生颜色对象，仅藏自绘层消除上下分界线。
-
-// 釜底抽薪：把自绘的 SBUILegibilityView 藏掉，改为显示持有真实文字的 kid0
-// （普通 UILabel，字体已被 v0.0.9 换成烘焙字体），用单层不透明文字绘制，
-// 彻底绕开易读性双层着色体系——这是分界线唯一根治方式。
-// ============================================================================
-// v0.0.18 颜色根治
-//
-// 截图逐像素采样铁证（e4ba1510.jpg，1179x2556）：
-//   数字"1"的同一根竖笔沿 y 采样：y=380 (119,118,100) 灰、y=860 (97,113,25) 深绿、
-//   y=940 (143,102,22) 橙（招牌从数字里透出来）。
-// → 数字是【深色 + 半透明】，颜色完全由背后的壁纸决定：压亮天空发灰、压树叶变绿、
-//    压招牌变橙。所谓"分界线"就是壁纸明暗交界被半透明数字透出来的那条边。
-//   这是 iOS 17.3 按壁纸明暗自动调深色的原生行为，字形一旦放大到几倍，
-//   整片发灰就非常明显（用户历次"变灰"投诉的同一个根）。
-//
-// 修法：纯色模式（默认开）——把数字改成【不透明单色】，颜色可选：
-//   ①跟随壁纸取色（默认）：从 SBUILegibilityView 的 legibilitySettings / drawingColor
-//     读系统自己算出来的壁纸色（就是用户说的"壁纸绿"），读不到时用苔绿兜底；
-//   ②纯白。
-// 同时强制整条文字链 alpha=1、layer.opacity=1，杜绝背景再透过来。
-// ============================================================================
-static UIColor *talltime_opaqueColor(UIColor *color) {
-    if (![color isKindOfClass:[UIColor class]]) return nil;
-    UIColor *resolved = color;
-    if ([color respondsToSelector:@selector(resolvedColorWithTraitCollection:)]) {
-        @try {
-            UIColor *r = [color resolvedColorWithTraitCollection:[UITraitCollection currentTraitCollection]];
-            if (r) resolved = r;
-        } @catch (NSException *e) {}
-    }
-    CGColorRef cg = resolved.CGColor;
-    UIColor *plain = cg ? [UIColor colorWithCGColor:cg] : resolved;
-    CGFloat r = 0, g = 0, b = 0, a = 0;
-    if ([plain getRed:&r green:&g blue:&b alpha:&a]) {
-        // 半透明色直接把 alpha 拉满（保留色相），这是消除"透背景"的关键一步。
-        return [UIColor colorWithRed:r green:g blue:b alpha:1.0];
-    }
-    CGFloat w = 0;
-    if ([plain getWhite:&w alpha:&a]) return [UIColor colorWithWhite:w alpha:1.0];
-    return [plain colorWithAlphaComponent:1.0];
-}
-
-// 苔绿兜底：读不到系统取色时用它，至少是"壁纸绿"而不是灰。
-// v0.0.19：原 (0.35,0.55,0.16) 压在花哨壁纸上偏暗、用户反馈"看不清楚"，整体提亮。
-static UIColor *talltime_fallbackTint(void) {
-    return [UIColor colorWithRed:0.36 green:0.78 blue:0.26 alpha:1.0];
-}
-
-// 一次性从 SBUILegibilityView 里挖系统算好的壁纸取色（drawingColor / settings 里的色）。
-static UIColor *talltime_wallpaperTint(UIView *legView) {
-    static UIColor *cached = nil;
-    static BOOL probed = NO;
-    // 还没碰到真正的 legView 时不要锁定结论（否则先跑的链会把 nil 缓存住）。
-    if (probed || !legView) return cached;
-    probed = YES;
-
-    NSMutableArray *candidates = [NSMutableArray array];
-    if (legView) {
-        for (NSString *key in @[@"drawingColor", @"shadowColor"]) {
-            @try {
-                id v = [legView valueForKey:key];
-                if ([v isKindOfClass:[UIColor class]]) [candidates addObject:v];
-            } @catch (NSException *e) {}
-        }
-        id settings = nil;
-        @try { settings = [legView valueForKey:@"legibilitySettings"]; } @catch (NSException *e) {}
-        if (settings) {
-            for (NSString *key in @[@"drawingColor", @"primaryColor", @"color",
-                                    @"backgroundColor", @"secondaryColor"]) {
-                @try {
-                    id v = [settings valueForKey:key];
-                    if ([v isKindOfClass:[UIColor class]]) [candidates addObject:v];
-                } @catch (NSException *e) {}
-            }
-        }
-    }
-
-    UIColor *picked = nil;
-    NSString *logLine = @"";
-    for (UIColor *c in candidates) {
-        UIColor *op = talltime_opaqueColor(c);
-        if (!op) continue;
-        CGFloat r = 0, g = 0, b = 0, a = 1;
-        [op getRed:&r green:&g blue:&b alpha:&a];
-        CGFloat mx = MAX(r, MAX(g, b)), mn = MIN(r, MIN(g, b));
-        CGFloat sat = mx > 0.001 ? (mx - mn) / mx : 0.0;
-        logLine = [logLine stringByAppendingFormat:@" %@=(%.2f,%.2f,%.2f,s=%.2f)",
-                   NSStringFromClass([c class]), r, g, b, sat];
-        // 只要带明显色相的就采用（纯白/纯黑这种无彩色不是"壁纸取色"）。
-        if (sat > 0.12 && mx > 0.15 && !picked) picked = op;
-    }
-
-    cached = picked;
-    talltime_log([NSString stringWithFormat:@"[TT][TINT] picked=%@ cands:%@",
-                  picked ? @"YES" : @"nil", logLine.length ? logLine : @" (none)"]);
-    return cached;
-}
-
-// 当前应该用的文字色（nil = 保持系统原生）。
-static UIColor *talltime_solidTextColor(UIView *legView) {
-    if (!talltime_solidEnabled()) return nil;
-    if (talltime_forceWhite()) return [UIColor colorWithWhite:1.0 alpha:1.0];
-    UIColor *tint = talltime_wallpaperTint(legView);
-    return tint ?: talltime_fallbackTint();
-}
-
-// 把 label / attributedText 的颜色统一改成不透明单色，并去掉阴影（阴影也会让字发灰）。
-static void talltime_applySolidColor(UILabel *l, UIColor *color) {
-    if (!l || !color) return;
-    l.textColor = color;
-    if (l.attributedText.length) {
-        NSMutableAttributedString *m = [l.attributedText mutableCopy];
-        NSRange all = NSMakeRange(0, m.length);
-        [m addAttribute:NSForegroundColorAttributeName value:color range:all];
-        [m removeAttribute:NSShadowAttributeName range:all];
-        if (![m isEqualToAttributedString:l.attributedText]) l.attributedText = m;
-    }
-    l.alpha = 1.0;
-    l.layer.opacity = 1.0;
-}
-
-static void talltime_flattenLegibility(UIView *label) {
-    UIView *legView = nil;
-    UILabel *textSource = nil;
-    for (UIView *kid in label.subviews) {
-        NSString *cls = NSStringFromClass([kid class]) ?: @"";
-        if ([cls isEqualToString:@"SBUILegibilityView"]) legView = kid;
-        // kid0：持有真实文字的隐藏 UILabel（attrLen>0）
-        if ([kid isKindOfClass:[UILabel class]] && ((UILabel *)kid).attributedText.length) {
-            textSource = (UILabel *)kid;
-        }
-    }
-
-    // ① 关闭易读性阴影层
-    if ([label respondsToSelector:@selector(setStrength:)]) {
-        @try { ((void (*)(id, SEL, double))objc_msgSend)(label, @selector(setStrength:), 0.0); } @catch (NSException *e) {}
-    }
-    if (legView && [legView respondsToSelector:@selector(setStrength:)]) {
-        @try { ((void (*)(id, SEL, double))objc_msgSend)(legView, @selector(setStrength:), 0.0); } @catch (NSException *e) {}
-    }
-    // v0.0.16 颜色策略：撤销 v0.0.13~15 的"静态色钉死 + 清滤镜"。
-    // 那套做法把动态 labelColor resolve 成静态白、又清掉 legibility 壁纸取色滤镜，
-    // 结果数字失去原来的绿色、整体发灰（用户："没有原来的色彩了"）。
-    // 本版保留系统原生颜色对象（含壁纸取色能力），只负责藏自绘层消除上下分界线。
-
-    // ④ 藏自绘层 + 显示文字源（只在同时找到两层时）
-    // frame 同步移到 applyToLabel 撑高之后统一做（talltime_syncRevealFrame）。
-    // 每帧强制 legView.hidden=YES 对抗系统 layout 重置；不再清任何滤镜。
-    if (legView && textSource) {
-        // 打标记，setHidden:/setAlpha:/updateImage/setImage: 会强制此层永不参与合成
-        objc_setAssociatedObject(legView, &kTallTimeLegKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (!legView.hidden) legView.hidden = YES;
-        // v0.0.19：hidden 会被系统 layout/动画重置，再压 alpha + 子视图 + 清 image 三层保险。
-        // 用户实测（v0.0.18 截图）：数字仍是半透明且上下分段 —— 说明可见的一直是这层
-        // legibility 自绘层（按背景明暗分段染色），我们 reveal 的 kid0 被系统每帧设回 hidden。
-        if (legView.alpha != 0.0) legView.alpha = 0.0;
-        for (UIView *sub in legView.subviews) {
-            if (!sub.hidden) sub.hidden = YES;
-        }
-        if ([legView respondsToSelector:@selector(setImage:)]) {
-            @try { ((void (*)(id, SEL, id))objc_msgSend)(legView, @selector(setImage:), nil); } @catch (NSException *e) {}
-        }
-        if (textSource.hidden || !textSource.alpha) {
-            textSource.hidden = NO;
-            textSource.alpha = 1.0;
-        }
-        BOOL firstReveal = ![objc_getAssociatedObject(textSource, &kTallTimeRevealedKey) boolValue];
-        if (firstReveal) {
-            objc_setAssociatedObject(textSource, &kTallTimeRevealedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        textSource.clipsToBounds = NO;
-
-        // v0.0.22：记下"屏幕内真正在画字的那条链"（kid0），作为自绘层唯一的锚点。
-        // v0.0.21 拿 _UIAnimatingLabel 当锚点，那个实例的屏幕矩形是 y=-823.96（离屏），
-        // 于是自绘层被挂到屏幕外 824pt —— 屏幕上只剩系统自己画的被裁字形（两条绿柱）。
-        talltime_visibleSrc = textSource;
-
-        // v0.0.18：纯色模式 —— 把显示层改成不透明单色（壁纸取色/纯白），
-        // 并强制 alpha=1，彻底断掉"背景透过来 → 上下明暗不同 → 看着发灰/有分界"。
-        // v0.0.21：窗口级自绘层已经画着实色字了（talltime_liveOverlay），这条链的文字
-        // 必须同步改透明 —— 否则两条链宽度略有差别（345 vs 322），会在自绘层两侧
-        // 露出绿色毛边，看着还是"有分层"。
-        UIColor *solid = talltime_solidTextColor(legView);
-        if (solid) {
-            talltime_applyDepth++;
-            if (talltime_liveOverlay) {
-                talltime_applyClearText(textSource);
-            } else {
-                talltime_applySolidColor(textSource, solid);
-                if ([label isKindOfClass:[UILabel class]]) talltime_applySolidColor((UILabel *)label, solid);
-            }
-            talltime_applyDepth--;
-        }
-
-        talltime_log([NSString stringWithFormat:
-            @"[TT][REVEAL] legHidden=%d srcClass=%@ srcHidden=%d srcFrame=%@ srcColor=%@ attrLen=%lu solid=%@",
-            legView.hidden, NSStringFromClass([textSource class]), textSource.hidden,
-            NSStringFromCGRect(textSource.frame), textSource.textColor ?: @"nil",
-            (unsigned long)textSource.attributedText.length, solid ?: @"native"]);
-
-        // v0.0.19 可见性诊断：确认到底哪一层在真正绘制（每 60 次打一行）
-        if (++talltime_visTick % 60 == 1) {
-            UIView *animView = nil;
-            for (UIView *sib in label.superview.subviews) {
-                if ([NSStringFromClass([sib class]) isEqualToString:@"_UIAnimatingLabel"]) {
-                    animView = sib;
-                    break;
-                }
-            }
-            id img = nil;
-            @try { img = [legView valueForKey:@"image"]; } @catch (NSException *e) {}
-            talltime_log([NSString stringWithFormat:
-                @"[TT][VIS] kid0 h=%d a=%.2f tr=%.2f | leg h=%d a=%.2f img=%@ | lbl %@ h=%d a=%.2f contents=%@ | anim h=%d a=%.2f",
-                textSource.hidden, textSource.alpha, textSource.transform.a,
-                legView.hidden, legView.alpha, img ? @"YES" : @"nil",
-                NSStringFromClass([label class]), label.hidden, label.alpha,
-                label.layer.contents ? @"YES" : @"nil",
-                animView ? (int)animView.hidden : -1, animView ? animView.alpha : -1.0]);
-        }
-    } else if (talltime_visibleSrc &&
-               (talltime_visibleSrc == (UILabel *)label ||
-                talltime_visibleSrc.superview == label)) {
-        // 这条链上根本没有 legibility 分层（或已被系统换掉）：旧锚点作废，
-        // 否则自绘层会一直对着一个已经从层级里消失的 label 算几何。
-        talltime_visibleSrc = nil;
-    }
-
-    // ⑤ 一次性 dump 自绘层结构，便于下版若仍有残留时精准 hook
-    if (legView) talltime_dumpLegibilityView(legView);
-}
-
-// v0.0.13 高度稳定：在 applyToLabel 撑高 frame 之后调用，把被 reveal 的 kid0
-// 文字源 frame 统一同步到 label 的最终 bounds。之前同步发生在撑高之前，
-// 拿到系统未撑高的 442pt vs 撑高后的 449pt，导致 srcFrame 高度在两者间跳动，
-// 视觉上"调宽度/每次点亮高度都在变"。现在每轮都用最终高度，恒定。
-static void talltime_syncRevealFrame(UIView *label, CGFloat charWidth) {
-    for (UIView *kid in label.subviews) {
-        if (![objc_getAssociatedObject(kid, &kTallTimeRevealedKey) boolValue]) continue;
-        // v0.0.16：先复位 transform、用 bounds+center 定好几何（不受 transform 反推），
-        // 最后再写 scaleX。kid0 是被 reveal 的隐藏文字源层 —— 日志 legHidden=1
-        // srcHidden=0 证明它才是实际显示层，宽度必须作用在这里。只缩放 X，高度恒定。
-        kid.transform = CGAffineTransformIdentity;
-        CGSize s = label.bounds.size;
-        kid.bounds = CGRectMake(0, 0, s.width, s.height);
-        kid.center = CGPointMake(s.width / 2.0, s.height / 2.0);
-        if (fabs(charWidth - 1.0) > 0.001) {
-            kid.transform = CGAffineTransformMakeScale(charWidth, 1.0);
-        }
-    }
-}
 
 // 核心：把目标 label 的字体替换为当前高度/粗度档位的烘焙字体
-// v0.0.22：flattenLegibility 里确定了"屏幕内可见链"（kid0）之后，自绘层必须立刻按新锚点
-// 重算一次几何 —— 否则要等下一次 layoutSubviews 才收敛，点亮瞬间会先看到一帧错位。
-// 只重新对齐几何/尺寸，不重建视图、不改字体配置。
-static void talltime_refreshOverlay(UIView *label) {
-    if (!label) return;
-    UILabel *anim = nil;
-    if ([NSStringFromClass([label class]) isEqualToString:@"_UIAnimatingLabel"] &&
-        [label isKindOfClass:[UILabel class]]) {
-        anim = (UILabel *)label;
-    } else if (label.superview) {
-        for (UIView *sib in label.superview.subviews) {
-            if ([NSStringFromClass([sib class]) isEqualToString:@"_UIAnimatingLabel"] &&
-                [sib isKindOfClass:[UILabel class]]) {
-                anim = (UILabel *)sib;
-                break;
-            }
-        }
-    }
-    if (!anim) return;
-    UILabel *ov = objc_getAssociatedObject(anim, &kTallTimeOverlayKey);
-    if (!ov) return;                       // 自绘层还没建过：交给 applyAnimatingLabel 建
-    UIFont *f = ov.font;
-    UIColor *c = ov.textColor;
-    if (!f || !c) return;
-
-    talltime_applyDepth++;
-    UILabel *live = talltime_syncOverlay(anim, f, c);
-    if (live && !live.hidden) {
-        // 自绘层已经落地在屏幕上：立刻把系统这条链的文字改透明，
-        // 免得两遍回调之间出现"系统字 + 自绘字"叠在一起的绿边重影。
-        for (UIView *kid in label.subviews) {
-            if ([objc_getAssociatedObject(kid, &kTallTimeRevealedKey) boolValue] &&
-                [kid isKindOfClass:[UILabel class]]) {
-                talltime_applyClearText((UILabel *)kid);
-            }
-        }
-        if ([objc_getAssociatedObject(label, &kTallTimeRevealedKey) boolValue] &&
-            [label isKindOfClass:[UILabel class]]) {
-            talltime_applyClearText((UILabel *)label);
-        }
-    }
-    talltime_applyDepth--;
-}
-
 static void talltime_applyToLabel(UIView *label, NSString *where) {
     if (!label || talltime_applyDepth > 0) return;
     if (![[TallTimeConfig talltime_shared] talltime_isEnabled]) return;
@@ -1183,17 +555,12 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     // 同时强制不透明前景色消除半透明叠壁纸的上下色差。
     if ([NSStringFromClass([label class]) isEqualToString:@"_UIAnimatingLabel"] &&
         [label isKindOfClass:[UILabel class]]) {
-        objc_setAssociatedObject(label, &kTallTimeAnimKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         talltime_applyAnimatingLabel((UILabel *)label, slot, wslot, targetSize, charWidth);
     }
 
     // v0.0.9：统一整棵子视图树的字体（含 SBUILegibilityLabel 内部隐藏的 kid0 测量标签
     // 和 SBUILegibilityView 内的绘制层），消除因两层字体不一致导致的水平分界线。
     talltime_unifyChildFonts(label, slot, wslot, targetSize, charWidth, 0);
-
-    // v0.0.10：关闭真正画字层(SBUILegibilityView)的易读性双层着色 + 强制文字不透明。
-    // 这是分界线（上浅下深）的真正根源，字体层面的修改对它无效。
-    talltime_flattenLegibility(label);
 
     // v0.0.17 根因修复（TallTime(16).log 稳定态铁证）：
     //   width=0.60 → bounds={419.5,401} frame={251.7,401} tx=0.60 中心 262.4（右偏 92pt）
@@ -1206,7 +573,6 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     // 高宽度时 bounds 被压到 50pt，文字挤窄换行 → 视觉高度抖动。
     // 修法：①本函数所有几何写入都在 transform=identity 下做；②拦截 UILabel setFrame:
     // 让系统写入同样在 identity 下落地；③水平中心锁死首次记录的 center.x。
-    CGAffineTransform restore = label.transform;
     label.transform = CGAffineTransformIdentity;
 
     UIFont *measureFont = talltime_bakedFontForSlot(slot, wslot, targetSize);
@@ -1218,7 +584,6 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
             label.frame = f;
         }
     }
-    talltime_syncRevealFrame(label, charWidth);
     label.clipsToBounds = NO;
     UIView *parent = label.superview;
     if (parent) parent.clipsToBounds = NO;
@@ -1244,20 +609,16 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
         label.center = ctr;
     }
 
-    // 宽度：几何全部落定后最后一步才写 scaleX。只对真正显示层 _UIAnimatingLabel 设；
-    // SBUILegibilityLabel 这条链的显示层是 kid0，由 syncRevealFrame 设 —— 分层各一次，
-    // 避免外层+内层同时缩放变成 scaleX²（5X → 25X）。
-    if ([NSStringFromClass([label class]) isEqualToString:@"_UIAnimatingLabel"]) {
-        label.transform = fabs(charWidth - 1.0) > 0.001
-            ? CGAffineTransformMakeScale(charWidth, 1.0) : CGAffineTransformIdentity;
-    } else {
-        label.transform = restore;
-    }
-
-    // v0.0.22：几何全部落定后，让自绘层按"屏幕内锚点"(kid0) 重算一次。
-    // 这一步是必须的 —— flattenLegibility 刚刚才确定锚点，若等下次 layout 回调，
-    // 点亮瞬间会先闪一帧自绘层关闭（屏幕上是系统被裁字形）。
-    talltime_refreshOverlay(label);
+    // v0.0.23 宽度：几何全部落定后才写 scaleX，并且只作用在"这块时间自己的 label"上。
+    // 5.3.6 是把 scaleX 写在被 reveal 的 kid0 上（当时那条链的 legView 被藏起来了）；
+    // 现在系统那层该画什么画什么、颜色一个像素都不改，所以缩放必须落在包住 legView
+    // 的 label 本身 —— transform 只影响渲染，不改 bounds/advance width，不会触发
+    // relayout，中心与高度都锁得住。
+    // 先打标记，让 setFrame: 拦截器知道"这个 transform 是我们加的"，宽度写入才能
+    // 在 identity 下落地、不被 UIKit 当外接矩形反推 bounds。
+    objc_setAssociatedObject(label, &kTallTimeScaledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    label.transform = fabs(charWidth - 1.0) > 0.001
+        ? CGAffineTransformMakeScale(charWidth, 1.0) : CGAffineTransformIdentity;
 
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     talltime_log([NSString stringWithFormat:
@@ -1268,12 +629,6 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
 
 static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString *where) {
     if (!timeView) return;
-    // v0.0.20：第一次拿到真正显示链 CSProminentTimeView 时，把它完整子树打一次，
-    // 便于下一版确认透视合成到底挂在哪一层（此前从未 dump 过这条链）。
-    if (isProminent && !talltime_promDumped) {
-        talltime_promDumped = YES;
-        talltime_dumpProminentTree(timeView, 0);
-    }
     UIView *label = talltime_findTextLabel(timeView, isProminent);
     if (!label) return;
     objc_setAssociatedObject(label, &kTallTimeMarkedLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1336,24 +691,6 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
     talltime_applyToLabel((UIView *)self, @"AnimatingLabel.setText");
 }
 
-// v0.0.21：自绘层挂在 window 上，必须以本 label 的生命周期为界。它一旦离开窗口
-// （解锁回主屏、锁屏重建、进入编辑壁纸），立刻摘掉自绘层，否则数字会残留在主屏。
-- (void)willMoveToWindow:(UIWindow *)newWindow {
-    %orig;
-    if (!newWindow && [objc_getAssociatedObject(self, &kTallTimeMarkedLabelKey) boolValue]) {
-        talltime_removeOverlay((UILabel *)self);
-        talltime_log(@"[TT][OVL] removed (leave window)");
-    }
-}
-
-- (void)didMoveToSuperview {
-    %orig;
-    if (!((UIView *)self).superview &&
-        [objc_getAssociatedObject(self, &kTallTimeMarkedLabelKey) boolValue]) {
-        talltime_removeOverlay((UILabel *)self);
-    }
-}
-
 %end
 
 %hook SBUILegibilityLabel
@@ -1362,44 +699,6 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
     %orig;
     if (![objc_getAssociatedObject(self, &kTallTimeMarkedLabelKey) boolValue]) return;
     talltime_applyToLabel((UIView *)self, @"Legibility.setFont");
-}
-
-%end
-
-// v0.0.14 变灰根治：系统会在 layout/动画任意时机把自绘 legibility 层设回
-// hidden=NO，它带着按壁纸明暗着色的 colorFilter，叠在浅色帽子上就把字染灰。
-// 对我们标记过的实例强制 setHidden:YES，让它彻底不参与合成。
-// v0.0.19 加厚：hidden 之外再压 alpha=0、setImage:nil、updateImage 直接空转，
-// 让这层连快照都生成不出来（用户实测它一直在画半透明分段字）。
-%hook SBUILegibilityView
-
-- (void)setHidden:(BOOL)hidden {
-    if ([objc_getAssociatedObject(self, &kTallTimeLegKey) boolValue]) {
-        %orig(YES);
-        return;
-    }
-    %orig(hidden);
-}
-
-- (void)setAlpha:(CGFloat)alpha {
-    if ([objc_getAssociatedObject(self, &kTallTimeLegKey) boolValue]) {
-        %orig(0.0);
-        return;
-    }
-    %orig(alpha);
-}
-
-- (void)setImage:(UIImage *)image {
-    if ([objc_getAssociatedObject(self, &kTallTimeLegKey) boolValue]) {
-        %orig(nil);
-        return;
-    }
-    %orig(image);
-}
-
-- (void)updateImage {
-    if ([objc_getAssociatedObject(self, &kTallTimeLegKey) boolValue]) return;
-    %orig;
 }
 
 %end
@@ -1413,30 +712,8 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
 // scaleX 以 center 为锚点，中心不变 → 位置与高度都不受影响。
 %hook UILabel
 
-// v0.0.19：系统每帧 layout 都会把我们 reveal 出来的 kid0（真实文字源 UILabel）
-// 设回 hidden=YES，导致真正可见的一直是 legibility 自绘层（半透明、按背景分段
-// 染色）—— 这就是"设了纯色却不生效、还是分段"的原因。这里对带标记的 kid0
-// 强制 hidden=NO / alpha=1，把它钉成唯一可见的文字层。
-- (void)setHidden:(BOOL)hidden {
-    if ([objc_getAssociatedObject(self, &kTallTimeRevealedKey) boolValue]) {
-        %orig(NO);
-        return;
-    }
-    %orig(hidden);
-}
-
-- (void)setAlpha:(CGFloat)alpha {
-    if ([objc_getAssociatedObject(self, &kTallTimeRevealedKey) boolValue]) {
-        %orig(1.0);
-        return;
-    }
-    %orig(alpha);
-}
-
 - (void)setFrame:(CGRect)frame {
-    BOOL kid = [objc_getAssociatedObject(self, &kTallTimeRevealedKey) boolValue];
-    BOOL anim = kid ? NO : [objc_getAssociatedObject(self, &kTallTimeAnimKey) boolValue];
-    if (!kid && !anim) {
+    if (![objc_getAssociatedObject(self, &kTallTimeScaledKey) boolValue]) {
         %orig;
         return;
     }

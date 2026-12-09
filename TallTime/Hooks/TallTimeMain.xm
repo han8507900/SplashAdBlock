@@ -41,7 +41,7 @@
 //         事件里同步应用；日志封顶 200 行覆盖写。
 // ============================================================================
 
-static NSString *const kTallTimeVersion = @"0.0.30";
+__attribute__((used)) static NSString *const kTallTimeVersion = @"1.0.0";
 static const char kTallTimeMarkedLabelKey = 2;
 static const char kTallTimeScaledKey = 13;    // v0.0.23: this label gets our scaleX (width slider)
 static const char kTallTimeOriginalSizeKey = 3;
@@ -57,77 +57,29 @@ static const CGFloat kTallTimeFontScale = 1.35;
 static NSInteger talltime_applyDepth = 0;
 static __weak UILabel *talltime_vibOwner = nil;   // v0.0.27：这条时间链对应的 label（weak）
 static BOOL talltime_vibBusy = NO;                // v0.0.28：扩磨砂层时的防重入闸
-static NSInteger talltime_vibWrites = 0;          // v0.0.29：累计写入数（仅诊断，不参与熔断）
 static double talltime_vibFuseWin = 0;            // v0.0.29：限流时间窗起点（CACurrentMediaTime）
 static NSInteger talltime_vibFuseCnt = 0;         // v0.0.29：当前时间窗内写入次数
-static const char *talltime_vibSrc = "vib";        // v0.0.30：诊断——本次扩展由谁触发
-static NSInteger talltime_chainHits = 0;      // v0.0.26：兜底计数（窗口迟迟不出现时强制 dump）
-static BOOL talltime_dumpedAnim = NO;         // _UIAnimatingLabel 已 dump
-static BOOL talltime_dumpedLeg = NO;          // SBUILegibilityLabel 已 dump
-static BOOL talltime_fontDiagnosed = NO;
-static BOOL talltime_structureDumped = NO;
-static BOOL talltime_kidDumped = NO;
-static BOOL talltime_animDumped = NO;
-
-// ---------- 轻量日志（覆盖写单文件，SpringBoard 可写全局目录，失败回退自身沙盒） ----------
-static NSString *talltime_logPath(void) {
-    static NSString *path = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSString *unified = @"/var/mobile/Documents/TallTime.log";
-        NSString *probe = @"/var/mobile/Documents/.talltime_probe";
-        if ([@"ok" writeToFile:probe atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
-            [[NSFileManager defaultManager] removeItemAtPath:probe error:nil];
-            path = unified;
-        } else {
-            NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-            path = docs.firstObject ?: @"/tmp/TallTime.log";
-        }
-    });
-    return path;
-}
 
 // v0.0.16 前置声明：applyAnimatingLabel 在 attributedBySlot 定义之前调用它。
 static NSAttributedString *talltime_attributedBySlot(NSAttributedString *attr, NSInteger slot,
                                                      NSInteger wslot, CGFloat targetSize,
                                                      CGFloat charWidth, BOOL *changed);
 
-static NSInteger talltime_logLines = 0;
-static void talltime_log(NSString *msg) {
-    if (talltime_logLines++ >= 200) return;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        [@"" writeToFile:talltime_logPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    });
-    NSString *line = [NSString stringWithFormat:@"%@\n", msg];
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:talltime_logPath()];
-    if (fh) {
-        [fh seekToEndOfFile];
-        [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-        [fh closeFile];
-    }
-}
-
 // 烘焙字体是通用字体（名字 TallTimeH<slot>W<wslot>，非 .SF 系统私有字体），
 // 注册确保 descriptor/fontWithName 可用。
 static void talltime_registerBakedFonts(void) {
     NSString *dir = talltime_resourcePath(@"/Library/Application Support/TallTime");
-    NSInteger okCount = 0, total = 0;
     for (NSInteger slot = 0; slot < kTallTimeSlotCount; slot++) {
         for (NSInteger wslot = 0; wslot < kTallTimeWeightSlotCount; wslot++) {
             NSString *fn = [NSString stringWithFormat:@"TallTimeH%ldW%ld.otf", (long)slot, (long)wslot];
             NSString *path = [dir stringByAppendingPathComponent:fn];
             if (![[NSFileManager defaultManager] fileExistsAtPath:path]) continue;
-            total++;
             NSURL *url = [NSURL fileURLWithPath:path];
             CFErrorRef err = NULL;
-            BOOL ok = CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, &err);
-            if (ok) okCount++;
+            (void)CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, &err);
             if (err) CFRelease(err);
         }
     }
-    talltime_log([NSString stringWithFormat:@"[TT][FONT] registered %ld/%ld baked fonts dir=%@",
-                  (long)okCount, (long)total, dir]);
 }
 
 // ---------- 工具 ----------
@@ -263,13 +215,6 @@ static UIFont *talltime_fontBySlot(UIFont *base, NSInteger slot, NSInteger wslot
     UIFont *baked = talltime_bakedFontForSlot(slot, wslot, targetSize);
     if (!baked) return base;
 
-    if (!talltime_fontDiagnosed) {
-        talltime_fontDiagnosed = YES;
-        talltime_log([NSString stringWithFormat:
-            @"[TT][BAKE] sys=%@ baseSize=%.1f -> slot=%ld wslot=%ld font=%@ size=%.1f (target=%.1f) width=%.2f asc=%.1f (no matrix)",
-            base.fontName ?: @"(nil)", base.pointSize, (long)slot, (long)wslot,
-            baked.fontName ?: @"(nil)", baked.pointSize, targetSize, charWidth, baked.ascender]);
-    }
     return baked;
 }
 
@@ -317,17 +262,6 @@ static void talltime_applyAnimatingLabel(UILabel *l, NSInteger slot, NSInteger w
 
     // v0.0.16 宽度 transform 统一在 applyToLabel 几何算完后设置（见函数末尾），
     // 这里不碰 transform —— 否则后续 frame/bounds 写回会被 UIKit 反推。
-    if (!talltime_animDumped) {
-        talltime_animDumped = YES;
-        NSDictionary *attrs = l.attributedText.length
-            ? [l.attributedText attributesAtIndex:0 effectiveRange:NULL] : nil;
-        talltime_log([NSString stringWithFormat:
-            @"[TT][ANIM] font=%@ fg=%@ textColor=%@ text=%@ bounds=%@ tx=%.2f",
-            ((UIFont *)attrs[NSFontAttributeName]).fontName ?: @"nil",
-            attrs[NSForegroundColorAttributeName] ?: @"nil", l.textColor ?: @"nil",
-            (l.attributedText.length ? l.attributedText.string : l.text),
-            NSStringFromCGRect(l.bounds), l.transform.a]);
-    }
 }
 
 static NSAttributedString *talltime_attributedBySlot(NSAttributedString *attr, NSInteger slot,
@@ -385,94 +319,11 @@ static void talltime_unifyChildFonts(UIView *view, NSInteger slot, NSInteger wsl
         } @catch (NSException *e) {}
         talltime_applyDepth--;
 
-        if (!talltime_kidDumped) {
-            talltime_kidDumped = YES;
-            NSString *kfont = @"-";
-            if ([kid respondsToSelector:@selector(font)]) {
-                @try { UIFont *f = [kid valueForKey:@"font"]; kfont = f.fontName ?: @"nilFont"; } @catch (NSException *e) {}
-            }
-            talltime_log([NSString stringWithFormat:@"[TT][KIDFIX] kid=%@ hidden=%d fontAfter=%@",
-                          NSStringFromClass([kid class]), kid.hidden, kfont]);
-        }
         // 递归一层，覆盖 SBUILegibilityView 可能持有的更深层 label
         talltime_unifyChildFonts(kid, slot, wslot, targetSize, charWidth, depth + 1);
     }
 }
 
-// 一次性结构诊断：dump 首次命中时 label 的分层/遮罩/属性分段，定位水平分界线根因。
-// 只跑一次，日志里 [TT][DUMP*] 前缀。
-static void talltime_dumpStructure(UIView *label) {
-    if (talltime_structureDumped) return;
-    talltime_structureDumped = YES;
-
-    // 1) attributedText 各 run 的颜色/阴影/字体分段（用 KVC 兼容 SBUILegibilityLabel 等非 UILabel 类）
-    NSAttributedString *attr = nil;
-    if ([label isKindOfClass:[UILabel class]]) {
-        attr = ((UILabel *)label).attributedText;
-    } else if ([label respondsToSelector:@selector(attributedText)]) {
-        @try { attr = [label valueForKey:@"attributedText"]; } @catch (NSException *e) {}
-    }
-    talltime_log([NSString stringWithFormat:@"[TT][DUMP1] class=%@ attrLen=%lu",
-                  NSStringFromClass([label class]), (unsigned long)attr.length]);
-    [attr enumerateAttributesInRange:NSMakeRange(0, attr.length) options:0
-                          usingBlock:^(NSDictionary *attrs, NSRange range, BOOL *stop) {
-        id fg = attrs[NSForegroundColorAttributeName];
-        id sh = attrs[NSShadowAttributeName];
-        UIFont *fn = attrs[NSFontAttributeName];
-        talltime_log([NSString stringWithFormat:
-            @"[TT][DUMP1] run{%lu,%lu} fg=%@ shadow=%@ font=%@",
-            (unsigned long)range.location, (unsigned long)range.length,
-            fg ?: @"nil", sh ?: @"nil", fn.fontName ?: @"nil"]);
-    }];
-
-    // 4) label 自身 subviews（SBUILegibilityLabel 内部常有前景/阴影两层 label）
-    NSArray *kids = label.subviews;
-    talltime_log([NSString stringWithFormat:@"[TT][DUMP4] subviews=%lu", (unsigned long)kids.count]);
-    for (NSUInteger i = 0; i < kids.count && i < 10; i++) {
-        UIView *kid = kids[i];
-        NSString *kfont = @"-";
-        if ([kid respondsToSelector:@selector(font)]) {
-            @try { UIFont *f = [kid valueForKey:@"font"]; kfont = f.fontName ?: @"nilFont"; } @catch (NSException *e) {}
-        }
-        NSInteger kAttrLen = -1;
-        if ([kid respondsToSelector:@selector(attributedText)]) {
-            @try { NSAttributedString *ka = [kid valueForKey:@"attributedText"]; kAttrLen = (NSInteger)ka.length; } @catch (NSException *e) {}
-        }
-        talltime_log([NSString stringWithFormat:@"[TT][DUMP4] kid%lu=%@ frame=%@ font=%@ attrLen=%ld hidden=%d alpha=%.2f",
-                      (unsigned long)i, NSStringFromClass([kid class]), NSStringFromCGRect(kid.frame),
-                      kfont, (long)kAttrLen, kid.hidden, kid.alpha]);
-    }
-
-    // 2) layer.mask / sublayers / contents
-    CALayer *layer = label.layer;
-    talltime_log([NSString stringWithFormat:
-        @"[TT][DUMP2] layer=%@ mask=%@ maskFrame=%@ contents=%@ masksToBounds=%d",
-        NSStringFromClass([layer class]),
-        layer.mask ? NSStringFromClass([layer.mask class]) : @"nil",
-        layer.mask ? NSStringFromCGRect(layer.mask.frame) : @"nil",
-        layer.contents ? @"YES" : @"nil", layer.masksToBounds]);
-    NSArray *subs = layer.sublayers;
-    talltime_log([NSString stringWithFormat:@"[TT][DUMP2] sublayers=%lu",
-                  (unsigned long)subs.count]);
-    for (NSUInteger i = 0; i < subs.count && i < 8; i++) {
-        CALayer *sl = subs[i];
-        talltime_log([NSString stringWithFormat:@"[TT][DUMP2] sub[%lu]=%@ frame=%@ contents=%@",
-                      (unsigned long)i, NSStringFromClass([sl class]),
-                      NSStringFromCGRect(sl.frame), sl.contents ? @"YES" : @"nil"]);
-    }
-
-    // 3) 父视图链（分界线可能来自上层 gradient view）
-    UIView *cur = label.superview;
-    NSInteger guard = 0;
-    while (cur && guard++ < 5) {
-        talltime_log([NSString stringWithFormat:@"[TT][DUMP3] super%ld=%@ frame=%@ subviews=%lu",
-                      (long)guard, NSStringFromClass([cur class]),
-                      NSStringFromCGRect(cur.frame), (unsigned long)cur.subviews.count]);
-        cur = cur.superview;
-    }
-}
-
-// ============================================================================
 // ============================================================================
 // v0.0.23 颜色策略（最终定案，用户要求）：
 //   完全不碰颜色、不藏任何层、不换显示层 —— 系统原本怎么画这块时间，就怎么画。
@@ -483,135 +334,6 @@ static void talltime_dumpStructure(UIView *label) {
 //   已全部删除。若系统原生就有分段，那是壁纸与系统取舍，插件不再干预。
 // ============================================================================
 
-// v0.0.25 精准定位「固定分界线」。
-// 用户实测：分界线位置与壁纸无关，线上是系统原生磨砂色、线下是灰色实字。
-// 位置固定 = 几何边界（某个视图只有原始高度 / 某个父视图 clipsToBounds 裁掉下半），
-// 与取色、易读性强度、滤镜全部无关 —— 这解释了为什么 v0.0.10~v0.0.21 在颜色上折腾九版无效。
-// 这里一次性打印整条时间视图链：类名 / frame / bounds / 屏幕坐标 / clipsToBounds / hidden / alpha，
-// 用屏幕坐标的 y + 高度直接对上用户截图里那条线的位置，就能确定是哪一层只盖了上半。
-static NSString *talltime_fontDesc(UIView *v) {
-    if (!v) return @"-";
-    UIFont *f = nil;
-    @try {
-        if ([v respondsToSelector:@selector(font)]) {
-            id o = [v valueForKey:@"font"];
-            if ([o isKindOfClass:[UIFont class]]) f = (UIFont *)o;
-        }
-        if (!f && [v respondsToSelector:@selector(attributedText)]) {
-            NSAttributedString *a = [v valueForKey:@"attributedText"];
-            if (a.length) {
-                id o = [a attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL];
-                if ([o isKindOfClass:[UIFont class]]) f = (UIFont *)o;
-            }
-        }
-    } @catch (NSException *e) {}
-    return f ? [NSString stringWithFormat:@"%@/%.0f", f.fontName ?: @"?", f.pointSize] : @"-";
-}
-
-static void talltime_dumpTree(UIView *v, UIWindow *win, NSInteger depth, NSInteger *budget) {
-    if (!v || !budget || *budget <= 0) return;
-    (*budget)--;
-    NSString *name = NSStringFromClass([v class]) ?: @"?";
-    CGRect scr = win ? [v convertRect:v.bounds toView:win] : v.frame;
-    talltime_log([NSString stringWithFormat:
-        @"[TT][CHAIN]%*s %@ f=%@ b=%@ scr=%@ clips=%d hid=%d a=%.2f font=%@",
-        (int)(depth * 2), "", name, NSStringFromCGRect(v.frame), NSStringFromCGRect(v.bounds),
-        NSStringFromCGRect(scr), v.clipsToBounds, v.hidden, v.alpha, talltime_fontDesc(v)]);
-    // 用 contents 画字的层（SBUILegibilityView / _UIAnimatingLabel 的宿主）要看这一行：
-    // image 只覆盖原始高度时，露在外面的下半截就是没有磨砂的裸字（用户看到的"灰色"）。
-    // 注意 layer.contents 是 CGImageRef 不是 NSObject，绝不能对它发 class 消息。
-    if ([name rangeOfString:@"Legibility"].location != NSNotFound ||
-        [name rangeOfString:@"Animating"].location != NSNotFound) {
-        id c = v.layer.contents;
-        NSString *ctype = @"nil";
-        double iw = 0, ih = 0;
-        if (c) {
-            CFTypeRef cf = (__bridge CFTypeRef)c;
-            if (CFGetTypeID(cf) == CGImageGetTypeID()) {
-                ctype = @"CGImage";
-                CGImageRef img = (__bridge CGImageRef)c;
-                iw = (double)CGImageGetWidth(img);
-                ih = (double)CGImageGetHeight(img);
-            } else {
-                ctype = @"other";
-            }
-        }
-        talltime_log([NSString stringWithFormat:
-            @"[TT][CHAIN]%*s  └lay contents=%@ img=%.0fx%.0f scale=%.2f sublayers=%lu masksToBounds=%d",
-            (int)(depth * 2), "", ctype, iw, ih,
-            v.layer.contentsScale, (unsigned long)v.layer.sublayers.count, v.layer.masksToBounds]);
-    }
-    if (depth >= 3) return;
-    NSArray *kids = v.subviews;
-    NSInteger n = (NSInteger)kids.count;
-    for (NSInteger i = 0; i < n && *budget > 0; i++) {
-        talltime_dumpTree(kids[(NSUInteger)i], win, depth + 1, budget);
-    }
-}
-
-static void talltime_dumpChain(UIView *label) {
-    if (!label) return;
-    // 两条链各 dump 一次：_UIAnimatingLabel（CSProminentTimeView）与 SBUILegibilityLabel（DateView）
-    NSString *cn = NSStringFromClass([label class]) ?: @"?";
-    if ([cn isEqualToString:@"_UIAnimatingLabel"]) {
-        if (talltime_dumpedAnim) return;
-        talltime_dumpedAnim = YES;
-    } else {
-        if (talltime_dumpedLeg) return;
-        talltime_dumpedLeg = YES;
-    }
-    UIWindow *win = label.window;
-    talltime_log([NSString stringWithFormat:
-        @"[TT][CHAIN] === %@ -> scr=%@ b=%@ win=%@ winBounds=%@ font=%@",
-        cn,
-        win ? NSStringFromCGRect([label convertRect:label.bounds toView:win]) : @"(nil)",
-        NSStringFromCGRect(label.bounds),
-        win ? NSStringFromClass([win class]) : @"(nil)",
-        win ? NSStringFromCGRect(win.bounds) : @"(nil)", talltime_fontDesc(label)]);
-    NSInteger budget = 40;
-    talltime_dumpTree(label, win, 0, &budget);
-    // v0.0.26：祖先链必须带「屏幕坐标 + 底边 y」。
-    // 目的：直接找出底边 ≈320pt（屏幕上那条分界线）的那个容器 —— 线上面的字有系统磨砂处理、
-    // 线下面掉成灰色，正是"字的墨迹超出了这个容器的高度"造成的。
-    UIView *cur = label.superview;
-    NSInteger guard = 0;
-    while (cur && guard++ < 10) {
-        CGRect s = win ? [cur convertRect:cur.bounds toView:win] : CGRectZero;
-        talltime_log([NSString stringWithFormat:
-            @"[TT][CHAIN] ^%ld %@ scr=%@ top=%.0f bottom=%.0f clips=%d hid=%d a=%.2f bg=%@",
-            (long)guard, NSStringFromClass([cur class]), NSStringFromCGRect(s),
-            s.origin.y, s.origin.y + s.size.height, cur.clipsToBounds, cur.hidden, cur.alpha,
-            cur.backgroundColor ? @"set" : @"nil"]);
-        cur = cur.superview;
-    }
-}
-
-// ============================================================================
-// v0.0.27 分界线根治（纯几何，不碰颜色）
-//
-// TallTime(18).log 把那条线定死在了某一层上：
-//   [TT][CHAIN] ^1 CSProminentTimeView    高 119     ← 系统原生时间框高度
-//   [TT][CHAIN] ^2 UIView(alpha=0)        高 251
-//   [TT][CHAIN] ^3 BSUIVibrancyEffectView 高 251     ← 磨砂/易读性合成层
-// 当时整条日期视图在 y=-852.67（转场中），换算回正常位置后这一层的底边 =
-// 322.00pt，与用用户截图逐像素量出的 320~323pt 完全一致。
-//
-// 也就是说：系统只给时间准备了 251pt 高的磨砂合成区（119pt 时间框 + 上 24.67
-// + 下 107.33 的余量）。我们把字形撑到 496pt 后，322pt 以下的墨迹落在合成区
-// 之外，系统不再给它做磨砂，只剩裸字 —— 看起来就是"下半截发灰"。
-// 这个边界只跟系统布局有关、与壁纸无关，所以换任何壁纸线的位置都不动；
-// 而高度调小、字形不越过它时一切正常。这就是那条线的全部真相。
-//
-// 修法：把这一层的 frame 往下扩到覆盖整块文字。**顶部永远不动、只改高度。**
-// v0.0.27 的教训（TallTime(19).log + 安全模式）：一开始用"与原 frame 取并集"，
-// 会连 top 一起改；而 ^2 UIView 是撑满这一层的、CSProminentTimeView 在里面顶部对齐
-// （偏移恒为 24.67pt），所以 top 一变时间就整体上移 110pt。更糟的是 label 的位置是在
-// 父坐标系里算的，改了本层 → label 位置变 → 又算出新目标 → 正反馈发散
-// （日志里 top 34.11 → -2.77 → -39.66 一路往屏幕上方跑），调上下位置时发散更快，
-// 布局无限递归 → 看门狗 → 安全模式。
-// 现在 top 恒等于 base.origin.y：^2 顶部不动 → 时间框顶部不动 → 时间位置一个像素都不移，
-// 且 label 位置不再受本次写入影响，不存在反馈回路。
-// ============================================================================
 static UIView *talltime_vibrancyHost(UIView *label) {
     UIView *v = label.superview;
     NSInteger guard = 0;
@@ -673,7 +395,6 @@ static void talltime_expandVibrancy(UIView *label) {
     talltime_vibFuseCnt++;
 
     talltime_vibBusy = YES;
-    talltime_vibWrites++;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     [CATransaction setAnimationDuration:0];
@@ -682,15 +403,6 @@ static void talltime_expandVibrancy(UIView *label) {
     } @finally {
         [CATransaction commit];
         talltime_vibBusy = NO;
-    }
-
-    static NSInteger vibLogBudget = 40;
-    if (vibLogBudget > 0) {
-        vibLogBudget--;
-        talltime_log([NSString stringWithFormat:
-            @"[TT][VIB] src=%s v=%p base=%@ label=%@ -> frame=%@ (top locked, h %.0f, writes=%ld)",
-            talltime_vibSrc, v, NSStringFromCGRect(base), NSStringFromCGRect(lr),
-            NSStringFromCGRect(v.frame), need, (long)talltime_vibWrites]);
     }
 }
 
@@ -735,7 +447,6 @@ static void talltime_displayLayoutSubviews(UIView *self, SEL _cmd) {
     if (talltime_origDisplayLayout) ((void (*)(id, SEL))talltime_origDisplayLayout)(self, _cmd);
     UILabel *l = talltime_findOnscreenAnimatingLabel(self, 0);
     if (l) {
-        talltime_vibSrc = "display";
         talltime_expandVibrancy(l);
     }
 }
@@ -750,7 +461,6 @@ static void talltime_vibLayoutSubviews(UIView *self, SEL _cmd) {
         if (owner && talltime_vibrancyHost(owner) == self) l = owner;
     }
     if (l) {
-        talltime_vibSrc = "vib";
         talltime_expandVibrancy(l);
     }
 }
@@ -801,8 +511,6 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
         // 居中算出的中心，与文字宽度无关，宽度怎么变都不会偏。
         objc_setAssociatedObject(label, &kTallTimeLockedCenterXKey, @(label.center.x),
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        // 首次命中、字体尚未被替换时 dump 原始分层结构（定位水平分界线根因）
-        talltime_dumpStructure(label);
     }
     CGFloat targetSize = systemSize * kTallTimeFontScale;
 
@@ -924,24 +632,7 @@ static void talltime_applyToLabel(UIView *label, NSString *where) {
     // v0.0.28：几何全部落定后，把包住这块时间的磨砂合成层往下扩到覆盖整块文字。
     // 只按 _UIAnimatingLabel（真正显示时间的那条链）算，避免三条链轮流把高度改成不同值。
     if ([NSStringFromClass([label class]) isEqualToString:@"_UIAnimatingLabel"]) {
-        talltime_vibSrc = "apply";
         talltime_expandVibrancy(label);
-    }
-
-    // v0.0.26：只在"真在屏上、已经撑高"时 dump，否则拿到的是离屏 demo 实例（子视图全 0）。
-    if (talltime_chainHits < 40) talltime_chainHits++;
-    BOOL onScreen = (label.window != nil) && (label.bounds.size.height > 200.0);
-    if (onScreen || talltime_chainHits == 12) {
-        talltime_dumpChain(label);
-    }
-    // v0.0.27：SLOT 是刷屏源（一次 layout 好几行），限流到 10 行只做过程留证。
-    static NSInteger slotLogBudget = 10;
-    if (slotLogBudget > 0) {
-        slotLogBudget--;
-        talltime_log([NSString stringWithFormat:
-            @"[TT][SLOT] label=%@ slot=%ld wslot=%ld scale=%.2f weight=%.2f width=%.2f top=%.0f tx=%.2f bounds=%@ frame=%@ via=%@",
-            NSStringFromClass([label class]), (long)slot, (long)wslot, scale, weight, charWidth, topOffset,
-            label.transform.a, NSStringFromCGRect(label.bounds), NSStringFromCGRect(label.frame), where]);
     }
 }
 
@@ -1115,13 +806,6 @@ static void talltime_applyFromView(UIView *timeView, BOOL isProminent, NSString 
             }
         }
 
-        talltime_log([NSString stringWithFormat:
-            @"=== TallTime v%@ ctor pid=%d enabled=%d scale=%.2f slot=%ld weight=%.2f wslot=%ld width=%.2f top=%.0f vibHook=%d ===",
-            kTallTimeVersion, getpid(),
-            [[TallTimeConfig talltime_shared] talltime_isEnabled],
-            talltime_currentScale(), (long)talltime_slotForScale(talltime_currentScale()),
-            talltime_currentWeight(), (long)talltime_weightSlot(talltime_currentWeight()),
-            talltime_currentCharWidth(), talltime_currentTopOffset(),
-            (talltime_origVibLayout ? 1 : 0) + (talltime_origDisplayLayout ? 10 : 0)]);
+        
     }
 }

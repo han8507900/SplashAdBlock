@@ -396,7 +396,7 @@ static BOOL splash_adblock_isYangshipin(void) {
 }
 
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.7.7"
+#define SPLASH_ADBLOCK_VERSION @"0.7.8"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -412,9 +412,9 @@ static BOOL splash_adblock_isYangshipin(void) {
 //          v0.6.9 竞品 dylib 随包附带、主插件退出腾讯视频注入；
 //          v0.7.1 腾讯视频整段移除；小翼管家真机确认无广告，日志全部关掉。
 static BOOL splash_adblock_logEnabled(void) {
-    // v0.7.6：下厨房键盘事件诊断 —— 临时开日志，抓完必须改回。
-    // 其余 App 定版不写日志。
-    return splash_adblock_isYangshipin() || splash_adblock_isXiachufang();
+    // v0.7.8：下厨房键盘失灵已定位并修复，定版关日志。
+    // 仅央视频仍在诊断中保留日志；其余 App 定版不写日志。
+    return splash_adblock_isYangshipin();
 }
 
 // 本次会话的唯一标志（版本号 + 启动时间戳），进程内只生成一次。
@@ -1626,34 +1626,7 @@ static void splash_adblock_yspHandleSplashVC(UIViewController *vc, NSString *whe
 static void splash_adblock_yspDumpWindowTree(NSString *tag);
 static void splash_adblock_yspStartProtection(void);
 
-// v0.7.6 键盘诊断（临时）：记录下厨房里 window 的 alpha / 交互被谁改掉。
-// 只记录、不改行为：%orig 原样调用，门控严格只在下厨房生效，各封顶 40 行。
-static NSInteger splash_adblock_kbdAlphaLogs = 0;
-static NSInteger splash_adblock_kbdInteractLogs = 0;
-
 %hook UIWindow
-- (void)setAlpha:(CGFloat)alpha {
-    %orig;
-    if (!splash_adblock_logEnabled() || !splash_adblock_isXiachufang()) return;
-    if (splash_adblock_kbdAlphaLogs >= 40) return;
-    splash_adblock_kbdAlphaLogs++;
-    NSString *root = NSStringFromClass([self.rootViewController class]) ?: @"nil";
-    splash_adblock_log([NSString stringWithFormat:
-        @"[KBD][setAlpha#%ld] level=%.0f key=%d alpha=%.2f root=%@ cls=%@",
-        (long)splash_adblock_kbdAlphaLogs, self.windowLevel, self.isKeyWindow,
-        alpha, root, NSStringFromClass([self class])]);
-}
-- (void)setUserInteractionEnabled:(BOOL)enabled {
-    %orig;
-    if (!splash_adblock_logEnabled() || !splash_adblock_isXiachufang()) return;
-    if (splash_adblock_kbdInteractLogs >= 40) return;
-    splash_adblock_kbdInteractLogs++;
-    NSString *root = NSStringFromClass([self.rootViewController class]) ?: @"nil";
-    splash_adblock_log([NSString stringWithFormat:
-        @"[KBD][setInteract#%ld] level=%.0f key=%d interact=%d root=%@ cls=%@",
-        (long)splash_adblock_kbdInteractLogs, self.windowLevel, self.isKeyWindow,
-        enabled, root, NSStringFromClass([self class])]);
-}
 - (void)didAddSubview:(UIView *)subview {
     %orig;
     if (!subview) return;
@@ -2210,46 +2183,6 @@ static inline double splash_adblock_zhiboElapsed(void) {
     if (splash_adblock_isYangshipin()) {
         splash_adblock_yspHandleSplashVC(self, @"viewDidAppear-global");
     }
-}
-%end
-
-// v0.7.6 键盘诊断（临时）：记录下厨房输入框是否尝试成为第一响应者、成没成。
-// 只记录、不改行为：%orig 原样返回；门控严格只在下厨房生效，各封顶 15 行。
-static NSInteger splash_adblock_kbdTFFocusLogs = 0;
-static NSInteger splash_adblock_kbdTVFocusLogs = 0;
-static NSString *splash_adblock_kbdWindowDesc(UIView *v) {
-    UIWindow *w = v.window;
-    if (!w) return @"(no window)";
-    return [NSString stringWithFormat:@"level=%.0f key=%d alpha=%.2f interact=%d cls=%@",
-            w.windowLevel, w.isKeyWindow, w.alpha, w.userInteractionEnabled,
-            NSStringFromClass([w class])];
-}
-%hook UITextField
-- (BOOL)becomeFirstResponder {
-    BOOL r = %orig;
-    if (splash_adblock_logEnabled() && splash_adblock_isXiachufang()
-        && splash_adblock_kbdTFFocusLogs < 15) {
-        splash_adblock_kbdTFFocusLogs++;
-        splash_adblock_log([NSString stringWithFormat:
-            @"[KBD][TF#%ld] cls=%@ result=%d win=%@",
-            (long)splash_adblock_kbdTFFocusLogs, NSStringFromClass([self class]), r,
-            splash_adblock_kbdWindowDesc(self)]);
-    }
-    return r;
-}
-%end
-%hook UITextView
-- (BOOL)becomeFirstResponder {
-    BOOL r = %orig;
-    if (splash_adblock_logEnabled() && splash_adblock_isXiachufang()
-        && splash_adblock_kbdTVFocusLogs < 15) {
-        splash_adblock_kbdTVFocusLogs++;
-        splash_adblock_log([NSString stringWithFormat:
-            @"[KBD][TV#%ld] cls=%@ result=%d win=%@",
-            (long)splash_adblock_kbdTVFocusLogs, NSStringFromClass([self class]), r,
-            splash_adblock_kbdWindowDesc(self)]);
-    }
-    return r;
 }
 %end
 

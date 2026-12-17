@@ -1,0 +1,45 @@
+name: Resign Insulation CN binaries
+
+on:
+  workflow_dispatch:
+
+jobs:
+  resign:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Decode and unpack binaries
+        run: |
+          set -euo pipefail
+          base64 -D -i insulation-resign/binaries.tar.gz.b64 -o binaries.tar.gz
+          mkdir -p bins
+          tar -xzf binaries.tar.gz -C bins
+          find bins -type f -print
+
+      - name: Ad-hoc resign Mach-O files
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' f; do
+            echo "=== signing $f"
+            if codesign --force --sign - --timestamp=none "$f"; then
+              codesign --verify --verbose=1 "$f"
+            else
+              echo "codesign failed, trying ldid"
+              if ! command -v ldid >/dev/null 2>&1; then
+                brew install ldid || true
+              fi
+              ldid -S "$f"
+            fi
+          done < <(find bins -type f -print0)
+
+      - name: Pack signed binaries
+        run: tar -czf signed-binaries.tar.gz -C bins var
+
+      - name: Upload signed binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: insulation-signed-binaries
+          path: signed-binaries.tar.gz
+          if-no-files-found: error

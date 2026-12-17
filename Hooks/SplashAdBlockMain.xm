@@ -396,7 +396,7 @@ static BOOL splash_adblock_isYangshipin(void) {
 }
 
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.7.6"
+#define SPLASH_ADBLOCK_VERSION @"0.7.7"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -784,6 +784,25 @@ static void splash_adblock_xcfArmShield(NSTimeInterval seconds) {
 
 // ---- 启动占位窗口：主界面就绪即揭掉（alpha=0，不 hidden、不移除） ----
 static NSInteger splash_adblock_xcfPlaceholderRetries = 0;
+static BOOL splash_adblock_xcfDidReveal = NO;   // v0.7.7：揭屏只做一次，杜绝反复关窗
+
+// v0.7.7 键盘失灵根因修复：
+// 旧版 xcfRevealMain 用 vc.view.window 当作"要关掉的占位窗"。真机日志证明，
+// 键盘弹出后 vc.view.window 会变成 UITextEffectsWindow / UIRemoteKeyboardWindow，
+// 于是插件对键盘窗执行 alpha=0 + userInteractionEnabled=NO —— 键盘就弹不出来了。
+// 正解：只认 root 是 LaunchScreenPlaceholderVC 的那个窗口，其它窗口一概不碰。
+static UIWindow *splash_adblock_xcfFindPlaceholderWindow(void) {
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        NSString *root = NSStringFromClass([w.rootViewController class]) ?: @"";
+        if ([root rangeOfString:@"Placeholder" options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+        NSString *cls = NSStringFromClass([w class]) ?: @"";
+        // 双保险：即便 root 名字撞车，类名是键盘/输入窗也一律跳过
+        if ([cls rangeOfString:@"Keyboard" options:NSCaseInsensitiveSearch].location != NSNotFound) continue;
+        if ([cls rangeOfString:@"TextEffects" options:NSCaseInsensitiveSearch].location != NSNotFound) continue;
+        return w;
+    }
+    return nil;
+}
 
 static BOOL splash_adblock_xcfMainUIReady(UIWindow *placeholderWindow) {
     for (UIWindow *w in [UIApplication sharedApplication].windows) {
@@ -800,23 +819,29 @@ static BOOL splash_adblock_xcfMainUIReady(UIWindow *placeholderWindow) {
 static void splash_adblock_xcfRevealMain(UIViewController *vc);
 
 static void splash_adblock_xcfRevealMain(UIViewController *vc) {
-    if (!vc) return;
+    (void)vc;   // v0.7.7：不再依赖 vc.view.window（键盘弹出后它会变成键盘窗）
     if (!splash_adblock_enabled() || !splash_adblock_isXiachufang()) return;
-    UIWindow *w = vc.view.window;
-    if (w && splash_adblock_xcfMainUIReady(w)) {
-        splash_adblock_fadeTree(vc.view);
+    if (splash_adblock_xcfDidReveal) return;          // 揭屏只做一次
+
+    // v0.7.7：精确定位占位窗，绝不用 vc.view.window —— 那会在键盘弹出时指向键盘窗。
+    UIWindow *w = splash_adblock_xcfFindPlaceholderWindow();
+    if (!w) return;                                   // 占位窗已不在，直接收手
+    if (splash_adblock_xcfMainUIReady(w)) {
+        splash_adblock_xcfDidReveal = YES;
+        splash_adblock_fadeTree(w.rootViewController.view);
         w.alpha = 0.0;
         w.userInteractionEnabled = NO;
         splash_adblock_xcfArmShield(12.0);
-        splash_adblock_log(@"[xcf][hook] LaunchScreenPlaceholderVC -> window alpha=0 (main UI revealed)");
+        splash_adblock_log([NSString stringWithFormat:
+            @"[xcf][FIX] placeholder revealed EXACT cls=%@ level=%.0f (keyboard safe)",
+            NSStringFromClass([w class]), w.windowLevel]);
         return;
     }
     if (splash_adblock_xcfPlaceholderRetries >= 20) return;   // 20×0.15s≈3s 上限，之后放弃（不长期驻留）
     splash_adblock_xcfPlaceholderRetries++;
-    __weak UIViewController *weakVC = vc;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        splash_adblock_xcfRevealMain(weakVC);
+        splash_adblock_xcfRevealMain(nil);
     });
 }
 
@@ -830,12 +855,9 @@ static void splash_adblock_xcfPlaceholderDidAppear(id self, SEL _cmd, BOOL anima
     }
     if (!splash_adblock_enabled() || !splash_adblock_isXiachufang()) return;
     if (![self isKindOfClass:[UIViewController class]]) return;
+    if (splash_adblock_xcfDidReveal) return;   // v0.7.7：已揭屏就不再 schedule
     splash_adblock_log(@"[xcf][hook] LaunchScreenPlaceholderVC viewDidAppear -> schedule reveal");
-    __weak UIViewController *weakVC = (UIViewController *)self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        splash_adblock_xcfRevealMain(weakVC);
-    });
+    splash_adblock_xcfRevealMain((UIViewController *)self);
 }
 
 static void splash_adblock_xcfInstallPlaceholderHook(void) {

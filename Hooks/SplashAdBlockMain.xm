@@ -396,7 +396,7 @@ static BOOL splash_adblock_isYangshipin(void) {
 }
 
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.7.9-diag"
+#define SPLASH_ADBLOCK_VERSION @"0.8.0"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -412,8 +412,9 @@ static BOOL splash_adblock_isYangshipin(void) {
 //          v0.6.9 竞品 dylib 随包附带、主插件退出腾讯视频注入；
 //          v0.7.1 腾讯视频整段移除；小翼管家真机确认无广告，日志全部关掉。
 static BOOL splash_adblock_logEnabled(void) {
-    // v0.7.9：威锋"划两下卡死"诊断中，临时开威锋日志；定位后下一版必须改回。
-    return splash_adblock_isYangshipin() || splash_adblock_isWPForum();
+    // v0.7.8：下厨房键盘失灵已定位并修复，定版关日志。
+    // 仅央视频仍在诊断中保留日志；其余 App 定版不写日志。
+    return splash_adblock_isYangshipin();
 }
 
 // 本次会话的唯一标志（版本号 + 启动时间戳），进程内只生成一次。
@@ -1238,77 +1239,12 @@ static void splash_adblock_wpSendToBack(UIView *v, NSString *why) {
     }
 }
 
-// 广告 SDK 常自己 `bringSubviewToFront:` 把广告抬回顶层 → shield 期内对广告类视图直接忽略，
-// 只拦广告类名，App 自己的视图不受影响。
-static void (*splash_adblock_wpOrigBringFront)(id, SEL, UIView *) = NULL;
-
-// ===== v0.7.9 诊断计数（定版删除）=====
-static volatile long splash_adblock_wpDiagBFCalls = 0;      // bringFront 进入次数
-static volatile long splash_adblock_wpDiagBFBlocked = 0;    // 判定为广告被吞次数
-static volatile long splash_adblock_wpDiagBFOrigNull = 0;   // orig 为空、调用被吞次数
-static volatile long splash_adblock_wpDiagDidAdd = 0;       // UIWindow didAddSubview 触发次数
-static volatile BOOL  splash_adblock_wpDiagStop = NO;       // 心跳自停标志
-
-// 子线程心跳：每 1s 打一条，记录主线程各计数器快照。
-// 主线程卡死时心跳仍在，计数器停涨即可判定"卡在哪一步"；80s 后自停，无残留常驻。
-static void splash_adblock_wpDiagStartHeartbeat(void) {
-    if (!splash_adblock_logEnabled() || !splash_adblock_isWPForum()) return;
-    dispatch_queue_t q = dispatch_queue_create("com.hzy.sab.wpdiag", DISPATCH_QUEUE_SERIAL);
-    dispatch_async(q, ^{
-        for (int i = 1; i <= 80 && !splash_adblock_wpDiagStop; i++) {
-            [NSThread sleepForTimeInterval:1.0];
-            if (!splash_adblock_logEnabled()) break;
-            splash_adblock_log([NSString stringWithFormat:
-                @"[wpDiag][beat %d] bfCalls=%ld blocked=%ld origNull=%ld didAdd=%ld shield=%d",
-                i, splash_adblock_wpDiagBFCalls, splash_adblock_wpDiagBFBlocked,
-                splash_adblock_wpDiagBFOrigNull, splash_adblock_wpDiagDidAdd,
-                splash_adblock_wpShieldActive()]);
-        }
-    });
-}
-
-static void splash_adblock_wpBringFront(id self, SEL _cmd, UIView *v) {
-    splash_adblock_wpDiagBFCalls++;
-    if (v && splash_adblock_wpActive() && splash_adblock_wpShieldActive()
-        && !splash_adblock_wpReordering) {
-        // 只拦"窗口的直接子视图且含广告"的那些层；App 自己的页面容器（信息流里可能
-        // 夹着原生广告）不拦，否则会把正常界面层级抬不上去。
-        BOOL adish = splash_adblock_wpViewLooksLikeAdView(v);
-        if (!adish && [v.superview isKindOfClass:[UIWindow class]]) {
-            adish = splash_adblock_wpTreeHasAdView(v, 0);
-        }
-        if (adish) {
-            splash_adblock_wpDiagBFBlocked++;
-            return;                                         // 广告想抬回顶层：忽略，保持沉底
-        }
-    }
-    if (splash_adblock_wpOrigBringFront) splash_adblock_wpOrigBringFront(self, _cmd, v);
-    else splash_adblock_wpDiagBFOrigNull++;
-}
-
-static void splash_adblock_wpInstallBringFrontHook(void) {
-    if (!splash_adblock_wpActive() || splash_adblock_wpOrigBringFront) return;
-    Method m = class_getInstanceMethod([UIWindow class], @selector(bringSubviewToFront:));
-    if (!m) {
-        splash_adblock_log(@"[wpDiag] bringFront Method=NULL -> hook NOT installed");
-        return;
-    }
-    IMP orig = method_getImplementation(m);
-    *(void **)(&splash_adblock_wpOrigBringFront) = (void *)orig;
-    method_setImplementation(m, (IMP)splash_adblock_wpBringFront);
-    // 关键诊断：UIWindow 自己是否声明了 bringSubviewToFront:
-    // 若没有，说明拿到的是父类 UIView 的实现，method_setImplementation 会污染全局 UIView。
-    BOOL ownImpl = NO;
-    unsigned int n = 0;
-    Method *list = class_copyMethodList([UIWindow class], &n);
-    for (unsigned int i = 0; i < n; i++) {
-        if (method_getName(list[i]) == @selector(bringSubviewToFront:)) { ownImpl = YES; break; }
-    }
-    if (list) free(list);
-    splash_adblock_log([NSString stringWithFormat:
-        @"[wpDiag] bringFront hooked uiWindowOwnImpl=%d origImp=%p (0=parent UIView, global pollution)",
-        ownImpl, orig]);
-}
+// v0.8.0：已移除全局 `bringSubviewToFront:` 替换。
+// 原因：UIWindow 自身未实现该方法，class_getInstanceMethod 拿到的是父类 UIView 的实现，
+// method_setImplementation 会把整个 App 所有 UIView 的 bringSubviewToFront: 一起换掉（全局污染），
+// 滑动列表时 UIKit 高频调用并在盾期内递归遍历视图树，拖死主线程（威锋"划两下卡死"）。
+// 威锋 v0.7.9 诊断实证：uiWindowOwnImpl=0、blocked=0——这套 hook 从未拦到任何广告，
+// 压制实际由 sendSubviewToBack 沉底 + sweep 兜底承担，删除它不影响去广告效果。
 
 static NSInteger splash_adblock_wpRecoverCount = 0;
 
@@ -1601,7 +1537,6 @@ static void splash_adblock_wpStartProtection(void) {
     splash_adblock_wpShieldUntil = [[NSDate date] timeIntervalSince1970] + 15.0;
     splash_adblock_wpLaunchTime = [[NSDate date] timeIntervalSince1970];
     splash_adblock_log(@"[wp] active: send-to-back (alpha untouched) + sweep fallback + block store/openURL 15s");
-    splash_adblock_wpInstallBringFrontHook();
     splash_adblock_wpScheduleSweeps();
 }
 
@@ -1698,7 +1633,6 @@ static void splash_adblock_yspStartProtection(void);
         return;
     }
     if (!splash_adblock_wpActive() || !splash_adblock_wpShieldActive()) return;
-    splash_adblock_wpDiagDidAdd++;                          // v0.7.9 诊断计数
     UIWindow *w = self;
     if (w.windowLevel > 100) return;                       // 键盘/状态栏/系统弹层
     UIView *rootView = w.rootViewController.view;
@@ -2622,7 +2556,5 @@ static void splash_adblock_yspStartProtection(void) {
         splash_adblock_xdStartProtection(); // 小度：压制开屏 window + 启动期 15s 摇一摇 shield
         splash_adblock_ndStartProtection(); // 百度网盘：压制开屏 window + 启动期 15s 摇一摇 shield
         splash_adblock_yspStartProtection(); // 央视频：一次性层级诊断（0.1/0.6/2.0s，封顶自停）
-        // v0.7.9 威锋卡死诊断：子线程心跳 + bringFront 调用统计（80s 自停，定版删除）
-        splash_adblock_wpDiagStartHeartbeat();
     }
 }

@@ -401,7 +401,7 @@ static BOOL splash_adblock_isYangshipin(void) {
 }
 
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.8.1-diag"
+#define SPLASH_ADBLOCK_VERSION @"0.8.2-diag"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -2540,7 +2540,6 @@ static void splash_adblock_yspStartProtection(void) {
 static mach_port_t splash_adblock_wpMainMachThread = 0;
 
 static void splash_adblock_wpStackSample(int idx) {
-    mach_port_t self = mach_task_self();
     mach_port_t mainTh = splash_adblock_wpMainMachThread;
     if (!mainTh) {
         splash_adblock_log(@"[wpStack] no main thread port");
@@ -2559,18 +2558,22 @@ static void splash_adblock_wpStackSample(int idx) {
         splash_adblock_log([NSString stringWithFormat:@"[wpStack] thread_get_state failed kr=%d", (int)kr]);
         return;
     }
-    uint64_t pc = state[32];
-    uint64_t fp = state[29];
-    uint64_t lr = state[30];
-    uint64_t sp = state[31];
+    // arm64e 栈上保存的 lr 带 PAC 签名（高位），剥到低 40 位才是真实虚拟地址
+    const uint64_t PAC_MASK = 0x000000ffffffffffULL;
+    uint64_t pc = state[32] & PAC_MASK;
+    uint64_t fp = state[29] & PAC_MASK;
+    uint64_t lr = state[30] & PAC_MASK;
+    uint64_t sp = state[31] & PAC_MASK;
 
     NSMutableString *line = [NSMutableString stringWithFormat:
         @"[wpStack][%d] pc=%p lr=%p fp=%p sp=%p",
         idx, (void *)pc, (void *)lr, (void *)fp, (void *)sp];
     uint64_t curPc = pc;
     uint64_t curFp = fp;
-    for (int frame = 0; frame < 24; frame++) {
+    mach_port_t self = mach_task_self();
+    for (int frame = 0; frame < 28; frame++) {
         Dl_info info;
+        memset(&info, 0, sizeof(info));
         const char *sname = NULL;
         const char *fname = NULL;
         if (dladdr((void *)curPc, &info)) {
@@ -2579,17 +2582,17 @@ static void splash_adblock_wpStackSample(int idx) {
         }
         const char *base = fname ? strrchr(fname, '/') : NULL;
         const char *shortName = base ? base + 1 : (fname ? fname : "?");
+        long off = (sname && info.dli_saddr) ? (long)((uintptr_t)curPc - (uintptr_t)info.dli_saddr) : 0L;
         [line appendFormat:@"\n    #%02d %p %s + %ld  (%s)",
-            frame, (void *)curPc, sname ? sname : "?",
-            sname ? (long)((uintptr_t)curPc - (uintptr_t)info.dli_saddr) : 0L, shortName];
+            frame, (void *)curPc, sname ? sname : "?", off, shortName];
         if (curFp == 0 || (curFp % 8) != 0 || curFp <= sp) break;
         uint64_t pair[2] = {0, 0};
         vm_size_t outSz = 0;
         kr = vm_read_overwrite(self, (vm_address_t)curFp, (vm_size_t)16,
                                (vm_address_t)pair, &outSz);
         if (kr != KERN_SUCCESS || outSz != 16) break;
-        uint64_t nextFp = pair[0];
-        uint64_t ret = pair[1];
+        uint64_t nextFp = pair[0] & PAC_MASK;
+        uint64_t ret = pair[1] & PAC_MASK;
         if (nextFp <= curFp) break;
         curFp = nextFp;
         curPc = ret;
@@ -2601,14 +2604,44 @@ static void splash_adblock_wpStartStackSampler(void) {
     if (!splash_adblock_enabled() || !splash_adblock_isWPForum()) return;
     splash_adblock_wpMainMachThread = mach_thread_self();
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-        for (int i = 1; i <= 60; i++) {
+        for (int i = 1; i <= 40; i++) {
             @autoreleasepool {
                 splash_adblock_wpStackSample(i);
             }
-            usleep(1500000);
+            usleep(800000);
         }
-        splash_adblock_log(@"[wpStack] sampler stopped (60 samples)");
+        splash_adblock_log(@"[wpStack] sampler stopped (40 samples)");
     });
+}
+
+// ===== v0.8.2-diag 临时异常捕获（定版整体删除）=====
+static void (*splash_adblock_wpOrigExceptionThrow)(id) = NULL;
+
+static void splash_adblock_wpExceptionThrow(id ex) {
+    @try {
+        NSString *name = NSStringFromClass([ex class]) ?: @"?";
+        NSString *reason = [ex reason] ?: @"?";
+        NSArray *syms = [ex callStackSymbols];
+        NSUInteger lim = MIN(syms.count, 14);
+        NSArray *top = [syms subarrayWithRange:NSMakeRange(0, lim)];
+        splash_adblock_log([NSString stringWithFormat:
+            @"[wpEx] EXCEPTION %@: %@\n%@", name, reason, [top componentsJoinedByString:@"\n"]]);
+    } @catch (id ignored) {
+        splash_adblock_log(@"[wpEx] (could not format exception)");
+    }
+    if (splash_adblock_wpOrigExceptionThrow) splash_adblock_wpOrigExceptionThrow(ex);
+}
+
+static void splash_adblock_wpInstallExceptionHook(void) {
+    if (!splash_adblock_enabled() || !splash_adblock_isWPForum()) return;
+    void *sym = dlsym(RTLD_DEFAULT, "objc_exception_throw");
+    if (!sym) {
+        splash_adblock_log(@"[wpEx] objc_exception_throw not found");
+        return;
+    }
+    MSHookFunction(sym, (void *)splash_adblock_wpExceptionThrow,
+                   (void **)&splash_adblock_wpOrigExceptionThrow);
+    splash_adblock_log([NSString stringWithFormat:@"[wpEx] installed at %p", sym]);
 }
 
 %ctor {
@@ -2633,6 +2666,7 @@ static void splash_adblock_wpStartStackSampler(void) {
         splash_adblock_xcfInstallPlaceholderHook();
         splash_adblock_wpStartProtection();
         splash_adblock_wpStartStackSampler(); // v0.8.1-diag：主线程栈采样（仅威锋，90s 自停）
+        splash_adblock_wpInstallExceptionHook(); // v0.8.2-diag：捕获 OC 异常原因
         splash_adblock_wpInstallSplashHook();
         splash_adblock_tyStartProtection(); // 小翼管家：压制 ESLaunchAd 开屏 window（兜底 tick 7 次自停）
         splash_adblock_zhStartProtection(); // 知乎：压制 ZHADSDK 开屏 window（7 次兜底自停）

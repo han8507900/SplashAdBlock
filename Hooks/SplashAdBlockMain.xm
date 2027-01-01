@@ -3,11 +3,6 @@
 #import <substrate.h>
 #import "SplashAdBlockConfig.h"
 #import "SplashAdBlockPrivate.h"
-#import <mach/mach.h>
-#include <mach/arm/thread_status.h>
-#import <dlfcn.h>
-#include <string.h>
-#include <unistd.h>
 
 // ============================================================================
 // 通用屏蔽插件（v0.7.5）
@@ -401,7 +396,7 @@ static BOOL splash_adblock_isYangshipin(void) {
 }
 
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.8.2-diag"
+#define SPLASH_ADBLOCK_VERSION @"0.8.3"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -417,8 +412,9 @@ static BOOL splash_adblock_isYangshipin(void) {
 //          v0.6.9 竞品 dylib 随包附带、主插件退出腾讯视频注入；
 //          v0.7.1 腾讯视频整段移除；小翼管家真机确认无广告，日志全部关掉。
 static BOOL splash_adblock_logEnabled(void) {
-    // v0.8.1-diag：威锋卡死主线程栈采样诊断中，临时开日志；定版后关闭。
-    return splash_adblock_isYangshipin() || splash_adblock_isWPForum();
+    // v0.7.8：下厨房键盘失灵已定位并修复，定版关日志。
+    // 仅央视频仍在诊断中保留日志；其余 App 定版不写日志。
+    return splash_adblock_isYangshipin();
 }
 
 // 本次会话的唯一标志（版本号 + 启动时间戳），进程内只生成一次。
@@ -1104,7 +1100,7 @@ static BOOL splash_adblock_wpViewLooksLikeAdView(UIView *v) {
 static BOOL splash_adblock_wpTreeHasAdView(UIView *v, NSInteger depth) {
     if (!v || depth > 12) return NO;
     if (splash_adblock_wpViewLooksLikeAdView(v)) return YES;
-    for (UIView *sub in v.subviews) {
+    for (UIView *sub in [v.subviews copy]) {
         if (splash_adblock_wpTreeHasAdView(sub, depth + 1)) return YES;
     }
     return NO;
@@ -1140,52 +1136,46 @@ static BOOL splash_adblock_wpIsAncestorOfRoot(UIView *v, UIView *rootView) {
     return [rootView isDescendantOfView:v];
 }
 
-// ---- 带记账的 fade：只动 alpha，可撤销 ----
-// 上限 600 条；撤销时按"是否是 root 的祖先（含 root 自身）"分流：
-// 属于祖先链的立刻还原 alpha，其余保留（那些是广告，本来就该保持透明）。
-static NSMutableArray *splash_adblock_wpFadedRefs = nil;
-static NSMutableArray *splash_adblock_wpFadedAlphas = nil;
+// ---- 带记账的 fade：只动 alpha，可撤销（v0.8.3 关联对象版，零悬垂） ----
+// v0.8.3：删除全局 NSValue(valueWithNonretainedObject:) 数组。
+// 该数组保存的是非持有裸指针，UIView 释放后不会自动变 nil，撤销时
+// [rootView isDescendantOfView:v] / v.alpha 会访问已释放对象 → SIGSEGV，
+// 被 GDT SDK 的 handleSignal 接管后主线程定格（威锋"划两下卡死"真因）。
+// 改用关联对象把原 alpha 存在 view 自身：随 view 释放自动回收，零悬垂、零增长。
+static const char splash_adblock_wpFadedAlphaKey = 0;
 
-static void splash_adblock_wpFadeRecorded(UIView *v) {
-    if (!v) return;
-    if (v.alpha > 0.01) {
-        if (!splash_adblock_wpFadedRefs) {
-            splash_adblock_wpFadedRefs = [NSMutableArray array];
-            splash_adblock_wpFadedAlphas = [NSMutableArray array];
-        }
-        if (splash_adblock_wpFadedRefs.count >= 600) {
-            [splash_adblock_wpFadedRefs removeAllObjects];
-            [splash_adblock_wpFadedAlphas removeAllObjects];
-        }
-        [splash_adblock_wpFadedRefs addObject:[NSValue valueWithNonretainedObject:v]];
-        [splash_adblock_wpFadedAlphas addObject:@(v.alpha)];
+static void splash_adblock_wpFadeRecorded(UIView *v, NSInteger depth) {
+    if (!v || depth > 14) return;
+    if (v.alpha > 0.01 &&
+        objc_getAssociatedObject(v, &splash_adblock_wpFadedAlphaKey) == nil) {
+        objc_setAssociatedObject(v, &splash_adblock_wpFadedAlphaKey,
+                                 @(v.alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        v.alpha = 0.0;
     }
-    v.alpha = 0.0;
-    for (UIView *sub in v.subviews) splash_adblock_wpFadeRecorded(sub);
+    NSArray *subs = [v.subviews copy];
+    for (UIView *sub in subs) splash_adblock_wpFadeRecorded(sub, depth + 1);
 }
 
+// 只沿 rootView → superview 祖先链还原；等价于旧版 isAncestorOfRoot 判定，
+// 但不持有任何跨对象指针，从根上杜绝悬垂访问。
 static NSInteger splash_adblock_wpUndoFadesAboveRoot(UIView *rootView) {
-    if (!rootView || splash_adblock_wpFadedRefs.count == 0) return 0;
-    NSMutableArray *keepRefs = [NSMutableArray array];
-    NSMutableArray *keepAlphas = [NSMutableArray array];
+    if (!rootView) return 0;
     NSInteger restored = 0;
-    NSUInteger n = splash_adblock_wpFadedRefs.count;
-    for (NSUInteger i = 0; i < n; i++) {
-        UIView *v = [splash_adblock_wpFadedRefs[i] nonretainedObjectValue];
-        if (!v) continue;
-        if (splash_adblock_wpIsAncestorOfRoot(v, rootView)) {
-            CGFloat a = [splash_adblock_wpFadedAlphas[i] doubleValue];
-            if (v.alpha < a - 0.001) {
-                v.alpha = a;
+    UIView *cur = rootView;
+    NSInteger guard = 0;
+    while (cur && guard++ < 32) {
+        NSNumber *orig = objc_getAssociatedObject(cur, &splash_adblock_wpFadedAlphaKey);
+        if (orig) {
+            CGFloat a = [orig doubleValue];
+            if (cur.alpha < a - 0.001) {
+                cur.alpha = a;
                 restored++;
             }
-        } else {
-            [keepRefs addObject:splash_adblock_wpFadedRefs[i]];
-            [keepAlphas addObject:splash_adblock_wpFadedAlphas[i]];
+            objc_setAssociatedObject(cur, &splash_adblock_wpFadedAlphaKey,
+                                     nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+        cur = cur.superview;
     }
-    splash_adblock_wpFadedRefs = keepRefs;
-    splash_adblock_wpFadedAlphas = keepAlphas;
     if (restored > 0) {
         splash_adblock_log([NSString stringWithFormat:
             @"[wp][UNDO] restored %ld view(s) on main-content chain", (long)restored]);
@@ -1205,7 +1195,7 @@ static NSInteger splash_adblock_wpUndoFadesAboveRoot(UIView *rootView) {
 static BOOL splash_adblock_wpWindowHasAdView(UIWindow *w) {
     if (!w) return NO;
     if (splash_adblock_wpViewLooksLikeAdView(w)) return YES;
-    for (UIView *sub in w.subviews) {
+    for (UIView *sub in [w.subviews copy]) {
         if (splash_adblock_wpTreeHasAdView(sub, 0)) return YES;
     }
     return NO;
@@ -1361,7 +1351,7 @@ static NSInteger splash_adblock_wpHideAdViews(UIView *v, UIView *rootView, UIVie
             splash_adblock_log([NSString stringWithFormat:
                 @"[wp][MATCH] ad view %@ -> fade container %@",
                 NSStringFromClass([v class]), NSStringFromClass([container class])]);
-            splash_adblock_wpFadeRecorded(container);
+            splash_adblock_wpFadeRecorded(container, 0);
         }
         return 1;
     }
@@ -1391,7 +1381,7 @@ static NSInteger splash_adblock_wpSweep(NSString *why) {
         if (!isMain) {
             BOOL adWin = splash_adblock_wpWindowIsAdHost(w);
             if (!adWin) {
-                for (UIView *sub in w.subviews) {
+                for (UIView *sub in [w.subviews copy]) {
                     if (splash_adblock_wpTreeHasAdView(sub, 0)) { adWin = YES; break; }
                 }
             }
@@ -1427,7 +1417,7 @@ static NSInteger splash_adblock_wpSweep(NSString *why) {
                         @"[wp][fade %@] %@ %@ a=%.2f big=%d ad=%d",
                         why, NSStringFromClass([sub class]), NSStringFromCGRect(f),
                         sub.alpha, big ? 1 : 0, adish ? 1 : 0]);
-                    splash_adblock_wpFadeRecorded(sub);
+                    splash_adblock_wpFadeRecorded(sub, 0);
                 }
             } else {
                 hits += splash_adblock_wpHideAdViews(sub, rootView, w, 0);
@@ -2533,117 +2523,6 @@ static void splash_adblock_yspStartProtection(void) {
 }
 %end
 
-// ===== v0.8.1-diag 临时主线程栈采样器（定版整体删除）=====
-// 在 %ctor（主线程）缓存 mach_thread_self()，子线程每 1.5s 直接挂起该 port 取
-// ARM64 寄存器，立即恢复，沿 AAPCS64 帧指针回溯并用 dladdr 符号化。
-// 全程 vm_read_overwrite，不分配内存、不常驻（60 次 / 90s 后线程退出）。
-static mach_port_t splash_adblock_wpMainMachThread = 0;
-
-static void splash_adblock_wpStackSample(int idx) {
-    mach_port_t mainTh = splash_adblock_wpMainMachThread;
-    if (!mainTh) {
-        splash_adblock_log(@"[wpStack] no main thread port");
-        return;
-    }
-    uint64_t state[34];
-    mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
-    kern_return_t kr = thread_suspend(mainTh);
-    if (kr != KERN_SUCCESS) {
-        splash_adblock_log([NSString stringWithFormat:@"[wpStack] thread_suspend failed kr=%d", (int)kr]);
-        return;
-    }
-    kr = thread_get_state(mainTh, ARM_THREAD_STATE64, (thread_state_t)state, &sc);
-    (void)thread_resume(mainTh);
-    if (kr != KERN_SUCCESS || sc < 33) {
-        splash_adblock_log([NSString stringWithFormat:@"[wpStack] thread_get_state failed kr=%d", (int)kr]);
-        return;
-    }
-    // arm64e 栈上保存的 lr 带 PAC 签名（高位），剥到低 40 位才是真实虚拟地址
-    const uint64_t PAC_MASK = 0x000000ffffffffffULL;
-    uint64_t pc = state[32] & PAC_MASK;
-    uint64_t fp = state[29] & PAC_MASK;
-    uint64_t lr = state[30] & PAC_MASK;
-    uint64_t sp = state[31] & PAC_MASK;
-
-    NSMutableString *line = [NSMutableString stringWithFormat:
-        @"[wpStack][%d] pc=%p lr=%p fp=%p sp=%p",
-        idx, (void *)pc, (void *)lr, (void *)fp, (void *)sp];
-    uint64_t curPc = pc;
-    uint64_t curFp = fp;
-    mach_port_t self = mach_task_self();
-    for (int frame = 0; frame < 28; frame++) {
-        Dl_info info;
-        memset(&info, 0, sizeof(info));
-        const char *sname = NULL;
-        const char *fname = NULL;
-        if (dladdr((void *)curPc, &info)) {
-            sname = info.dli_sname;
-            fname = info.dli_fname;
-        }
-        const char *base = fname ? strrchr(fname, '/') : NULL;
-        const char *shortName = base ? base + 1 : (fname ? fname : "?");
-        long off = (sname && info.dli_saddr) ? (long)((uintptr_t)curPc - (uintptr_t)info.dli_saddr) : 0L;
-        [line appendFormat:@"\n    #%02d %p %s + %ld  (%s)",
-            frame, (void *)curPc, sname ? sname : "?", off, shortName];
-        if (curFp == 0 || (curFp % 8) != 0 || curFp <= sp) break;
-        uint64_t pair[2] = {0, 0};
-        vm_size_t outSz = 0;
-        kr = vm_read_overwrite(self, (vm_address_t)curFp, (vm_size_t)16,
-                               (vm_address_t)pair, &outSz);
-        if (kr != KERN_SUCCESS || outSz != 16) break;
-        uint64_t nextFp = pair[0] & PAC_MASK;
-        uint64_t ret = pair[1] & PAC_MASK;
-        if (nextFp <= curFp) break;
-        curFp = nextFp;
-        curPc = ret;
-    }
-    splash_adblock_log(line);
-}
-
-static void splash_adblock_wpStartStackSampler(void) {
-    if (!splash_adblock_enabled() || !splash_adblock_isWPForum()) return;
-    splash_adblock_wpMainMachThread = mach_thread_self();
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-        for (int i = 1; i <= 40; i++) {
-            @autoreleasepool {
-                splash_adblock_wpStackSample(i);
-            }
-            usleep(800000);
-        }
-        splash_adblock_log(@"[wpStack] sampler stopped (40 samples)");
-    });
-}
-
-// ===== v0.8.2-diag 临时异常捕获（定版整体删除）=====
-static void (*splash_adblock_wpOrigExceptionThrow)(id) = NULL;
-
-static void splash_adblock_wpExceptionThrow(id ex) {
-    @try {
-        NSString *name = NSStringFromClass([ex class]) ?: @"?";
-        NSString *reason = [ex reason] ?: @"?";
-        NSArray *syms = [ex callStackSymbols];
-        NSUInteger lim = MIN(syms.count, 14);
-        NSArray *top = [syms subarrayWithRange:NSMakeRange(0, lim)];
-        splash_adblock_log([NSString stringWithFormat:
-            @"[wpEx] EXCEPTION %@: %@\n%@", name, reason, [top componentsJoinedByString:@"\n"]]);
-    } @catch (id ignored) {
-        splash_adblock_log(@"[wpEx] (could not format exception)");
-    }
-    if (splash_adblock_wpOrigExceptionThrow) splash_adblock_wpOrigExceptionThrow(ex);
-}
-
-static void splash_adblock_wpInstallExceptionHook(void) {
-    if (!splash_adblock_enabled() || !splash_adblock_isWPForum()) return;
-    void *sym = dlsym(RTLD_DEFAULT, "objc_exception_throw");
-    if (!sym) {
-        splash_adblock_log(@"[wpEx] objc_exception_throw not found");
-        return;
-    }
-    MSHookFunction(sym, (void *)splash_adblock_wpExceptionThrow,
-                   (void **)&splash_adblock_wpOrigExceptionThrow);
-    splash_adblock_log([NSString stringWithFormat:@"[wpEx] installed at %p", sym]);
-}
-
 %ctor {
     @autoreleasepool {
         (void)splash_adblock_enabled();
@@ -2665,8 +2544,6 @@ static void splash_adblock_wpInstallExceptionHook(void) {
         splash_adblock_zhiboStartProbe();
         splash_adblock_xcfInstallPlaceholderHook();
         splash_adblock_wpStartProtection();
-        splash_adblock_wpStartStackSampler(); // v0.8.1-diag：主线程栈采样（仅威锋，90s 自停）
-        splash_adblock_wpInstallExceptionHook(); // v0.8.2-diag：捕获 OC 异常原因
         splash_adblock_wpInstallSplashHook();
         splash_adblock_tyStartProtection(); // 小翼管家：压制 ESLaunchAd 开屏 window（兜底 tick 7 次自停）
         splash_adblock_zhStartProtection(); // 知乎：压制 ZHADSDK 开屏 window（7 次兜底自停）

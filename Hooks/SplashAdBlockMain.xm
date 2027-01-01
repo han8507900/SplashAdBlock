@@ -6,7 +6,6 @@
 #import <mach/mach.h>
 #include <mach/arm/thread_status.h>
 #import <dlfcn.h>
-#import <pthread.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -2535,42 +2534,27 @@ static void splash_adblock_yspStartProtection(void) {
 %end
 
 // ===== v0.8.1-diag 临时主线程栈采样器（定版整体删除）=====
-// 子线程每 1.5s 用 Mach API 挂起主线程取 ARM64 寄存器，立即恢复，
-// 沿 AAPCS64 帧指针回溯并用 dladdr 符号化。全程 mach_vm_read_overwrite，
-// 不分配内存、不常驻（60 次 / 90s 后线程退出）。压制逻辑不受影响。
+// 在 %ctor（主线程）缓存 mach_thread_self()，子线程每 1.5s 直接挂起该 port 取
+// ARM64 寄存器，立即恢复，沿 AAPCS64 帧指针回溯并用 dladdr 符号化。
+// 全程 vm_read_overwrite，不分配内存、不常驻（60 次 / 90s 后线程退出）。
+static mach_port_t splash_adblock_wpMainMachThread = 0;
+
 static void splash_adblock_wpStackSample(int idx) {
     mach_port_t self = mach_task_self();
-    thread_array_t threads = NULL;
-    mach_msg_type_number_t tcount = 0;
-    kern_return_t kr = task_threads(self, &threads, &tcount);
-    if (kr != KERN_SUCCESS || tcount == 0) {
-        splash_adblock_log(@"[wpStack] task_threads failed");
-        if (kr == KERN_SUCCESS && threads) vm_deallocate(self, (vm_address_t)threads, tcount * sizeof(thread_t));
+    mach_port_t mainTh = splash_adblock_wpMainMachThread;
+    if (!mainTh) {
+        splash_adblock_log(@"[wpStack] no main thread port");
         return;
     }
-    pthread_t mainPt = pthread_main_thread_np();
-    mach_port_t mainTh = threads[0];
-    BOOL found = NO;
-    for (mach_msg_type_number_t i = 0; i < tcount; i++) {
-        pthread_t pt = pthread_from_mach_thread_np(threads[i]);
-        if (pt && pthread_equal(pt, mainPt)) { mainTh = threads[i]; found = YES; break; }
-    }
-    for (mach_msg_type_number_t i = 0; i < tcount; i++) {
-        if (threads[i] != mainTh) mach_port_deallocate(self, threads[i]);
-    }
-    vm_deallocate(self, (vm_address_t)threads, tcount * sizeof(thread_t));
-
     uint64_t state[34];
     mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
-    kr = thread_suspend(mainTh);
+    kern_return_t kr = thread_suspend(mainTh);
     if (kr != KERN_SUCCESS) {
-        splash_adblock_log(@"[wpStack] thread_suspend failed");
-        mach_port_deallocate(self, mainTh);
+        splash_adblock_log([NSString stringWithFormat:@"[wpStack] thread_suspend failed kr=%d", (int)kr]);
         return;
     }
     kr = thread_get_state(mainTh, ARM_THREAD_STATE64, (thread_state_t)state, &sc);
     (void)thread_resume(mainTh);
-    mach_port_deallocate(self, mainTh);
     if (kr != KERN_SUCCESS || sc < 33) {
         splash_adblock_log([NSString stringWithFormat:@"[wpStack] thread_get_state failed kr=%d", (int)kr]);
         return;
@@ -2581,8 +2565,8 @@ static void splash_adblock_wpStackSample(int idx) {
     uint64_t sp = state[31];
 
     NSMutableString *line = [NSMutableString stringWithFormat:
-        @"[wpStack][%d] pc=%p lr=%p fp=%p sp=%p foundMain=%d",
-        idx, (void *)pc, (void *)lr, (void *)fp, (void *)sp, (int)found];
+        @"[wpStack][%d] pc=%p lr=%p fp=%p sp=%p",
+        idx, (void *)pc, (void *)lr, (void *)fp, (void *)sp];
     uint64_t curPc = pc;
     uint64_t curFp = fp;
     for (int frame = 0; frame < 24; frame++) {
@@ -2600,9 +2584,9 @@ static void splash_adblock_wpStackSample(int idx) {
             sname ? (long)((uintptr_t)curPc - (uintptr_t)info.dli_saddr) : 0L, shortName];
         if (curFp == 0 || (curFp % 8) != 0 || curFp <= sp) break;
         uint64_t pair[2] = {0, 0};
-        mach_vm_size_t outSz = 0;
-        kr = mach_vm_read_overwrite(self, (mach_vm_address_t)curFp, 16,
-                                    (mach_vm_address_t)pair, &outSz);
+        vm_size_t outSz = 0;
+        kr = vm_read_overwrite(self, (vm_address_t)curFp, (vm_size_t)16,
+                               (vm_address_t)pair, &outSz);
         if (kr != KERN_SUCCESS || outSz != 16) break;
         uint64_t nextFp = pair[0];
         uint64_t ret = pair[1];
@@ -2615,6 +2599,7 @@ static void splash_adblock_wpStackSample(int idx) {
 
 static void splash_adblock_wpStartStackSampler(void) {
     if (!splash_adblock_enabled() || !splash_adblock_isWPForum()) return;
+    splash_adblock_wpMainMachThread = mach_thread_self();
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
         for (int i = 1; i <= 60; i++) {
             @autoreleasepool {

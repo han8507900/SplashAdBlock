@@ -3,6 +3,12 @@
 #import <substrate.h>
 #import "SplashAdBlockConfig.h"
 #import "SplashAdBlockPrivate.h"
+#import <mach/mach.h>
+#include <mach/arm/thread_status.h>
+#import <dlfcn.h>
+#import <pthread.h>
+#include <string.h>
+#include <unistd.h>
 
 // ============================================================================
 // 通用屏蔽插件（v0.7.5）
@@ -396,7 +402,7 @@ static BOOL splash_adblock_isYangshipin(void) {
 }
 
 // ---------- 轻量日志（按需开关，无常驻监听、无轮询） ----------
-#define SPLASH_ADBLOCK_VERSION @"0.8.0"
+#define SPLASH_ADBLOCK_VERSION @"0.8.1-diag"
 
 // 日志默认关闭：已定版 App 每次启动不再生成任何日志文件。
 // 接入新 App 做诊断时，这里临时指向它的 bundle，真机验证通过后**下一版必须改回 NO**。
@@ -412,9 +418,8 @@ static BOOL splash_adblock_isYangshipin(void) {
 //          v0.6.9 竞品 dylib 随包附带、主插件退出腾讯视频注入；
 //          v0.7.1 腾讯视频整段移除；小翼管家真机确认无广告，日志全部关掉。
 static BOOL splash_adblock_logEnabled(void) {
-    // v0.7.8：下厨房键盘失灵已定位并修复，定版关日志。
-    // 仅央视频仍在诊断中保留日志；其余 App 定版不写日志。
-    return splash_adblock_isYangshipin();
+    // v0.8.1-diag：威锋卡死主线程栈采样诊断中，临时开日志；定版后关闭。
+    return splash_adblock_isYangshipin() || splash_adblock_isWPForum();
 }
 
 // 本次会话的唯一标志（版本号 + 启动时间戳），进程内只生成一次。
@@ -2529,6 +2534,98 @@ static void splash_adblock_yspStartProtection(void) {
 }
 %end
 
+// ===== v0.8.1-diag 临时主线程栈采样器（定版整体删除）=====
+// 子线程每 1.5s 用 Mach API 挂起主线程取 ARM64 寄存器，立即恢复，
+// 沿 AAPCS64 帧指针回溯并用 dladdr 符号化。全程 mach_vm_read_overwrite，
+// 不分配内存、不常驻（60 次 / 90s 后线程退出）。压制逻辑不受影响。
+static void splash_adblock_wpStackSample(int idx) {
+    mach_port_t self = mach_task_self();
+    thread_array_t threads = NULL;
+    mach_msg_type_number_t tcount = 0;
+    kern_return_t kr = task_threads(self, &threads, &tcount);
+    if (kr != KERN_SUCCESS || tcount == 0) {
+        splash_adblock_log(@"[wpStack] task_threads failed");
+        if (kr == KERN_SUCCESS && threads) vm_deallocate(self, (vm_address_t)threads, tcount * sizeof(thread_t));
+        return;
+    }
+    pthread_t mainPt = pthread_main_thread_np();
+    mach_port_t mainTh = threads[0];
+    BOOL found = NO;
+    for (mach_msg_type_number_t i = 0; i < tcount; i++) {
+        pthread_t pt = pthread_from_mach_thread_np(threads[i]);
+        if (pt && pthread_equal(pt, mainPt)) { mainTh = threads[i]; found = YES; break; }
+    }
+    for (mach_msg_type_number_t i = 0; i < tcount; i++) {
+        if (threads[i] != mainTh) mach_port_deallocate(self, threads[i]);
+    }
+    vm_deallocate(self, (vm_address_t)threads, tcount * sizeof(thread_t));
+
+    uint64_t state[34];
+    mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
+    kr = thread_suspend(mainTh);
+    if (kr != KERN_SUCCESS) {
+        splash_adblock_log(@"[wpStack] thread_suspend failed");
+        mach_port_deallocate(self, mainTh);
+        return;
+    }
+    kr = thread_get_state(mainTh, ARM_THREAD_STATE64, (thread_state_t)state, &sc);
+    (void)thread_resume(mainTh);
+    mach_port_deallocate(self, mainTh);
+    if (kr != KERN_SUCCESS || sc < 33) {
+        splash_adblock_log([NSString stringWithFormat:@"[wpStack] thread_get_state failed kr=%d", (int)kr]);
+        return;
+    }
+    uint64_t pc = state[32];
+    uint64_t fp = state[29];
+    uint64_t lr = state[30];
+    uint64_t sp = state[31];
+
+    NSMutableString *line = [NSMutableString stringWithFormat:
+        @"[wpStack][%d] pc=%p lr=%p fp=%p sp=%p foundMain=%d",
+        idx, (void *)pc, (void *)lr, (void *)fp, (void *)sp, (int)found];
+    uint64_t curPc = pc;
+    uint64_t curFp = fp;
+    for (int frame = 0; frame < 24; frame++) {
+        Dl_info info;
+        const char *sname = NULL;
+        const char *fname = NULL;
+        if (dladdr((void *)curPc, &info)) {
+            sname = info.dli_sname;
+            fname = info.dli_fname;
+        }
+        const char *base = fname ? strrchr(fname, '/') : NULL;
+        const char *shortName = base ? base + 1 : (fname ? fname : "?");
+        [line appendFormat:@"\n    #%02d %p %s + %ld  (%s)",
+            frame, (void *)curPc, sname ? sname : "?",
+            sname ? (long)((uintptr_t)curPc - (uintptr_t)info.dli_saddr) : 0L, shortName];
+        if (curFp == 0 || (curFp % 8) != 0 || curFp <= sp) break;
+        uint64_t pair[2] = {0, 0};
+        mach_vm_size_t outSz = 0;
+        kr = mach_vm_read_overwrite(self, (mach_vm_address_t)curFp, 16,
+                                    (mach_vm_address_t)pair, &outSz);
+        if (kr != KERN_SUCCESS || outSz != 16) break;
+        uint64_t nextFp = pair[0];
+        uint64_t ret = pair[1];
+        if (nextFp <= curFp) break;
+        curFp = nextFp;
+        curPc = ret;
+    }
+    splash_adblock_log(line);
+}
+
+static void splash_adblock_wpStartStackSampler(void) {
+    if (!splash_adblock_enabled() || !splash_adblock_isWPForum()) return;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        for (int i = 1; i <= 60; i++) {
+            @autoreleasepool {
+                splash_adblock_wpStackSample(i);
+            }
+            usleep(1500000);
+        }
+        splash_adblock_log(@"[wpStack] sampler stopped (60 samples)");
+    });
+}
+
 %ctor {
     @autoreleasepool {
         (void)splash_adblock_enabled();
@@ -2550,6 +2647,7 @@ static void splash_adblock_yspStartProtection(void) {
         splash_adblock_zhiboStartProbe();
         splash_adblock_xcfInstallPlaceholderHook();
         splash_adblock_wpStartProtection();
+        splash_adblock_wpStartStackSampler(); // v0.8.1-diag：主线程栈采样（仅威锋，90s 自停）
         splash_adblock_wpInstallSplashHook();
         splash_adblock_tyStartProtection(); // 小翼管家：压制 ESLaunchAd 开屏 window（兜底 tick 7 次自停）
         splash_adblock_zhStartProtection(); // 知乎：压制 ZHADSDK 开屏 window（7 次兜底自停）
